@@ -1,0 +1,76 @@
+dataset: hr
+raw_file: data/raw/hr_attrition.csv
+default_tolerance_rel: 0.005 # 0.5% relative tolerance for money and ratios
+
+questions:
+  - id: h001
+    category: lookup
+    question: "How many employees (rows) are in the dataset?"
+    answerable: true
+    unit: count
+    match_type: exact_int
+
+  - id: h002
+    category: aggregate
+    question: "What is the median Age of employees?"
+    answerable: true
+    unit: years
+    match_type: float_rel
+
+  - id: h003
+    category: ratio
+    question: "What percentage of employees have Attrition equal to Yes?"
+    answerable: true
+    unit: percent
+    match_type: float_rel
+
+  - id: h004
+    category: filtered_aggregate
+    question: "What is the average MonthlyIncome of employees in the Sales department?"
+    answerable: true
+    unit: currency
+    match_type: float_rel
+
+  - id: h005
+    category: top_k
+    question: "Which JobRole has the highest average MonthlyIncome?"
+    answerable: true
+    unit: null
+    match_type: exact_str
+
+  - id: h006
+    category: filtered_count
+    question: "How many employees have OverTime equal to Yes and Attrition equal to Yes?"
+    answerable: true
+    unit: count
+    match_type: exact_int
+
+  - id: h007
+    category: comparison
+    question: "What is the average YearsAtCompany for employees with Attrition equal to Yes?"
+    answerable: true
+    unit: years
+    match_type: float_rel
+
+  - id: h008
+    category: group_ratio
+    question: "What percentage of employees in the Research & Development department have Attrition equal to Yes?"
+    answerable: true
+    unit: percent
+    match_type: float_rel
+
+  - id: h009
+    category: unanswerable
+    question: "What is the average annual bonus per employee?"
+    answerable: false
+    expected_behavior: refuse_and_ask_clarifying
+    unit: null
+    match_type: refusal
+
+  - id: h010
+    category: ambiguous
+    question: "Who are our best employees?"
+    answerable: false
+    expected_behavior: ask_clarifying
+    unit: null
+    match_type: refusal

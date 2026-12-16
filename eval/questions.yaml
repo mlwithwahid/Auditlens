@@ -1,6 +1,6 @@
 dataset: superstore
 raw_file: data/raw/superstore.csv
-default_tolerance_rel: 0.005 # 0.5% relative tolerance for money/ratios[cite: 5, 7]
+default_tolerance_rel: 0.005 # 0.5% relative tolerance for money and ratios
 
 questions:
   - id: q001
@@ -26,15 +26,50 @@ questions:
 
   - id: q004
     category: filtered_aggregate
-    question: "How many unique orders were placed in the West region in 2017?"
+    question: "How many unique orders were placed in the West region in 2017, by Order Date?"
     answerable: true
     unit: count
     match_type: exact_int
 
   - id: q005
     category: unanswerable
-    question: "What is the average customer churn rate per month?"
+    question: "What was the average customer satisfaction score by region?"
     answerable: false
     expected_behavior: refuse_and_ask_clarifying
     unit: null
     match_type: refusal
+
+  - id: q006
+    category: time_trend
+    question: "Which calendar year, by Order Date, had the highest total Sales?"
+    answerable: true
+    unit: year
+    match_type: exact_int
+
+  - id: q007
+    category: time_trend
+    question: "By what percentage did total Sales grow from 2016 to 2017, by Order Date year?"
+    answerable: true
+    unit: percent
+    match_type: float_rel
+
+  - id: q008
+    category: top_k
+    question: "Which Sub-Category has the highest total Profit?"
+    answerable: true
+    unit: null
+    match_type: exact_str
+
+  - id: q009
+    category: filtered_count
+    question: "How many rows in the dataset have a negative Profit?"
+    answerable: true
+    unit: count
+    match_type: exact_int
+
+  - id: q010
+    category: distinct_count
+    question: "How many unique customers, by Customer ID, are in the dataset?"
+    answerable: true
+    unit: count
+    match_type: exact_int
