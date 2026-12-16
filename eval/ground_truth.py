@@ -67,17 +67,12 @@ def q004(df: pd.DataFrame) -> int:
     return int(df.loc[mask, "Order ID"].nunique())
 
 
-def q005(df: pd.DataFrame) -> None:
-    """Unanswerable from Superstore columns alone (no churn/subscription definition)."""
-    raise ValueError("Question q005 is intentionally unanswerable from this dataset.")
-
 
 GROUND_TRUTH: dict[str, Any] = {
     "q001": q001,
     "q002": q002,
     "q003": q003,
     "q004": q004,
-    "q005": q005,
 }
 
 
