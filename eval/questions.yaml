@@ -1,0 +1,40 @@
+dataset: superstore
+raw_file: data/raw/superstore.csv
+default_tolerance_rel: 0.005 # 0.5% relative tolerance for money/ratios[cite: 5, 7]
+
+questions:
+  - id: q001
+    category: aggregate
+    question: "What is the total Sales across all orders?"
+    answerable: true
+    unit: USD
+    match_type: float_rel
+
+  - id: q002
+    category: group_by
+    question: "What is the total Profit for the Technology category?"
+    answerable: true
+    unit: USD
+    match_type: float_rel
+
+  - id: q003
+    category: ratio
+    question: "What is the overall profit margin (total Profit divided by total Sales) as a percentage?"
+    answerable: true
+    unit: percent
+    match_type: float_rel
+
+  - id: q004
+    category: filtered_aggregate
+    question: "How many unique orders were placed in the West region in 2017?"
+    answerable: true
+    unit: count
+    match_type: exact_int
+
+  - id: q005
+    category: unanswerable
+    question: "What is the average customer churn rate per month?"
+    answerable: false
+    expected_behavior: refuse_and_ask_clarifying
+    unit: null
+    match_type: refusal
