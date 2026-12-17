@@ -11,6 +11,7 @@ import yaml
 from dotenv import load_dotenv
 
 from .fake import FakeProvider
+from .gemini import GeminiProvider
 from .types import Completion, Provider
 
 logger = logging.getLogger("auditlens.llm")
@@ -95,7 +96,13 @@ class LLMClient:
         self.cache_dir = Path(cache_dir)
         self.spend_file = Path(spend_file)
         self.models_file = Path(models_file)
-        self.provider_registry = dict(provider_registry or {"fake": FakeProvider()})
+        if provider_registry is None:
+            self.provider_registry = {
+                "fake": FakeProvider(),
+                "gemini": GeminiProvider(api_key_loader=lambda: load_api_key("gemini")),
+            }
+        else:
+            self.provider_registry = dict(provider_registry)
 
     def _read_spend(self) -> float:
         if not self.spend_file.exists():
@@ -140,7 +147,6 @@ class LLMClient:
 
         self._check_spend_limit()
         provider_name = str(models[model]["provider"])
-        load_api_key(provider_name)
         selected_provider = provider
         if selected_provider is None:
             selected_provider = self.provider_registry.get(provider_name)

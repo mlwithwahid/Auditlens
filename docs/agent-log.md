@@ -12,3 +12,18 @@
 - Changed: added independent DuckDB crosscheck script and synthetic tests
 - Tests: pytest -q 41 passed; ruff check . clean
 - Left open: none
+
+## 17-12-2026 - Gemini provider adapter
+- Changed: added Gemini provider, pricing, key-check script, mocked tests, and SDK dependency
+- Tests: pytest -q 49 passed; ruff check . clean
+- Left open: none
+
+## 17-12-2026 - Gemini request timeout
+- Changed: added YAML-configured Gemini request timeout and mocked coverage
+- Tests: pytest -q 51 passed; ruff check . clean
+- Left open: none
+
+## 17-12-2026 - Gemini flash-lite default
+- Changed: added flash-lite pricing/default and 504 timeout conversion coverage
+- Tests: pytest -q 54 passed; ruff check . clean
+- Left open: none
