@@ -27,3 +27,8 @@
 - Changed: added flash-lite pricing/default and 504 timeout conversion coverage
 - Tests: pytest -q 54 passed; ruff check . clean
 - Left open: none
+
+## 17-12-2026 - analyst agent scaffold
+- Changed: added analyst agent flow, response/figure validation, and focused tests
+- Tests: pytest -q 62 passed; ruff check . clean
+- Left open: analyst_system.txt intentionally absent for user-authored prompt
