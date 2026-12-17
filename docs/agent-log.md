@@ -7,3 +7,8 @@
 - Changed: sandbox runner, AST defense-in-depth checker, Docker image, tests, pytest marker
 - Tests: pytest -q 33 passed with Docker; ruff check . clean
 - Left open: none
+
+## 17-12-2026 - benchmark SQL crosscheck
+- Changed: added independent DuckDB crosscheck script and synthetic tests
+- Tests: pytest -q 41 passed; ruff check . clean
+- Left open: none
