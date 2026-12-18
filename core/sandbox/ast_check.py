@@ -1,20 +1,8 @@
-"""Defense-in-depth checks for submitted Python code; the Docker sandbox is the real protection."""
+"""Defense-in-depth import and syntax checks; Docker remains the security boundary."""
 
 import ast
 
-FORBIDDEN_IMPORTS = {
-    "os",
-    "sys",
-    "subprocess",
-    "socket",
-    "shutil",
-    "ctypes",
-    "multiprocessing",
-    "requests",
-    "urllib",
-    "http",
-    "importlib",
-}
+ALLOWED_IMPORTS = {"pandas", "numpy", "json", "math", "datetime"}
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "open", "__import__"}
 
 
@@ -30,15 +18,15 @@ def check_code(code: str) -> list[str]:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root_name = alias.name.split(".", maxsplit=1)[0]
-                if root_name in FORBIDDEN_IMPORTS:
+                if root_name not in ALLOWED_IMPORTS:
                     violations.append(
                         f"Import of {alias.name!r} is not allowed on line {node.lineno}"
                     )
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            root_name = node.module.split(".", maxsplit=1)[0]
-            if root_name in FORBIDDEN_IMPORTS:
+        elif isinstance(node, ast.ImportFrom):
+            root_name = node.module.split(".", maxsplit=1)[0] if node.module else None
+            if node.level or root_name not in ALLOWED_IMPORTS:
                 violations.append(
-                    f"Import from {node.module!r} is not allowed on line {node.lineno}"
+                    f"Import from {(node.module or '.')!r} is not allowed on line {node.lineno}"
                 )
         elif isinstance(node, ast.Call):
             function_name = (

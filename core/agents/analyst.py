@@ -2,15 +2,15 @@
 
 import json
 import os
-import shutil
 import tempfile
 from pathlib import Path
 from typing import Annotated, Literal
 
+import pandas as pd
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from core.ingest import load_table, profile
+from core.ingest import load_table, profile, save_working_copy
 from core.llm import FakeProvider, GeminiProvider, Provider
 from core.llm.client import DEFAULT_CACHE_DIR, DEFAULT_MODELS_FILE, DEFAULT_SPEND_FILE, LLMClient
 from core.sandbox.ast_check import check_code
@@ -25,6 +25,7 @@ class CodeResponse(BaseModel):
 
     type: Literal["code"]
     code: str = Field(min_length=1)
+    assumptions: list[str] = Field(default_factory=list)
 
 
 class RefusalResponse(BaseModel):
@@ -52,11 +53,17 @@ class Figure(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     label: str = Field(min_length=1)
-    value: int | float
+    value: int | float | str
     unit: str
 
 
-FIGURES_ADAPTER = TypeAdapter(list[Figure])
+class SandboxFiguresResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    figures: list[Figure]
+
+
+FIGURES_ADAPTER = TypeAdapter(SandboxFiguresResponse)
 
 
 class AnalystResult(BaseModel):
@@ -64,6 +71,7 @@ class AnalystResult(BaseModel):
 
     type: Literal["completed"] = "completed"
     code: str
+    assumptions: list[str]
     figures: list[Figure]
 
 
@@ -198,7 +206,7 @@ class AnalystAgent:
         payload = {
             "question": question,
             "profile": masked_profile,
-            "dataset_path": f"/data/{source.name}",
+            "dataset_path": "/data/table.parquet",
         }
         messages = [
             {
@@ -236,12 +244,16 @@ class AnalystAgent:
                 continue
 
             try:
-                figures = self._run_in_sandbox(response.code, source)
+                figures = self._run_in_sandbox(response.code, dataset)
             except AnalystOutputError as error:
                 last_error = str(error)
                 continue
 
-            return AnalystResult(code=response.code, figures=figures)
+            return AnalystResult(
+                code=response.code,
+                assumptions=response.assumptions,
+                figures=figures,
+            )
 
         raise AnalystExecutionError(
             f"Analyst could not produce valid results after {MAX_AGENT_RETRIES} retries. "
@@ -249,13 +261,17 @@ class AnalystAgent:
         )
 
     @staticmethod
-    def _run_in_sandbox(code: str, source: Path) -> list[Figure]:
+    def _run_in_sandbox(code: str, dataset: pd.DataFrame) -> list[Figure]:
         with tempfile.TemporaryDirectory(prefix="auditlens-analyst-data-") as data_dir_name:
-            data_dir = Path(data_dir_name)
-            shutil.copyfile(source, data_dir / source.name)
-            result = run_code(code, data_dir)
+            working_copy = save_working_copy(dataset, "analyst", data_dir_name)
+            sandbox_code = (
+                "import pandas as pd\n"
+                "df = pd.read_parquet('/data/table.parquet')\n"
+                f"{code}"
+            )
+            result = run_code(sandbox_code, working_copy.parent)
 
         error = _sandbox_error(result)
         if error:
             raise AnalystOutputError(error)
-        return _parse_figures(result.stdout)
+        return _parse_figures(result.stdout).figures

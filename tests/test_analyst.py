@@ -10,6 +10,11 @@ from core.agents import (
     ClarifyingQuestionResponse,
     RefusalResponse,
 )
+from core.agents.analyst import (
+    AnalystOutputError,
+    _parse_figures,
+    _parse_model_response,
+)
 from core.llm import Completion, FakeProvider
 from core.sandbox.runner import SandboxResult
 
@@ -60,7 +65,7 @@ def test_refusal_uses_default_model_and_only_sends_masked_profile(tmp_path):
     assert "person@example.com" not in model_input
     assert "pe****@example.com" in model_input
     assert "amount,12" not in model_input
-    assert "/data/customers.csv" in model_input
+    assert "/data/table.parquet" in model_input
 
 
 def test_clarifying_question_response_is_validated_and_returned(tmp_path):
@@ -95,8 +100,8 @@ def test_failed_code_retries_and_validates_figure_output(tmp_path, monkeypatch):
     dataset_file = tmp_path / "sample.csv"
     dataset_file.write_text("value\n1\n2\n", encoding="utf-8")
     provider = ScriptedFakeProvider([
-        '{"type":"code","code":"print(1)"}',
-        '{"type":"code","code":"print(2)"}',
+        '{"type":"code","code":"print(1)","assumptions":["retry"]}',
+        '{"type":"code","code":"print(2)","assumptions":["all rows included"]}',
     ])
     sandbox_calls = []
 
@@ -114,7 +119,7 @@ def test_failed_code_retries_and_validates_figure_output(tmp_path, monkeypatch):
             )
         return SandboxResult(
             ok=True,
-            stdout='[{"label":"Rows","value":2,"unit":"rows"}]',
+            stdout='{"figures":[{"label":"Rows","value":2,"unit":"rows"}]}',
             stderr="",
             exit_code=0,
             timed_out=False,
@@ -127,6 +132,7 @@ def test_failed_code_retries_and_validates_figure_output(tmp_path, monkeypatch):
 
     assert isinstance(result, AnalystResult)
     assert result.code == "print(2)"
+    assert result.assumptions == ["all rows included"]
     assert result.figures[0].model_dump() == {
         "label": "Rows",
         "value": 2,
@@ -135,7 +141,44 @@ def test_failed_code_retries_and_validates_figure_output(tmp_path, monkeypatch):
     assert provider.calls == 2
     assert "exit code 1" in provider.messages_seen[1][-1]["content"]
     assert "private dataset value" not in provider.messages_seen[1][-1]["content"]
-    assert all(names == ["sample.csv"] for _, names in sandbox_calls)
+    assert all(names == ["table.parquet"] for _, names in sandbox_calls)
+    assert all("df = pd.read_parquet('/data/table.parquet')" in code for code, _ in sandbox_calls)
+
+
+def test_text_figure_and_free_form_unit_are_accepted():
+    figures = _parse_figures(
+        '{"figures":[{"label":"top_region","value":"West","unit":"region name"}]}'
+    )
+
+    assert figures.figures[0].value == "West"
+    assert figures.figures[0].unit == "region name"
+
+
+def test_code_reply_assumptions_are_optional_strings():
+    response = _parse_model_response('{"type":"code","code":"print(1)"}')
+    assert response.assumptions == []
+
+    with pytest.raises(AnalystOutputError, match="required schema"):
+        _parse_model_response(
+            '{"type":"code","code":"print(1)","assumptions":"not a list"}'
+        )
+
+
+@pytest.mark.parametrize("non_finite", ["NaN", "Infinity", "-Infinity"])
+def test_figure_rejects_non_finite_numeric_values(non_finite):
+    with pytest.raises(AnalystOutputError, match="required figure schema"):
+        _parse_figures(
+            '{"figures":[{"label":"invalid","value":'
+            + non_finite
+            + ',"unit":"count"}]}'
+        )
+
+
+def test_figure_rejects_empty_label_and_stdout_requires_object_shape():
+    with pytest.raises(AnalystOutputError, match="required figure schema"):
+        _parse_figures('{"figures":[{"label":"","value":1,"unit":"count"}]}')
+    with pytest.raises(AnalystOutputError, match="required figure schema"):
+        _parse_figures('[{"label":"rows","value":1,"unit":"count"}]')
 
 
 @pytest.mark.parametrize(
@@ -210,10 +253,8 @@ def test_code_runs_in_docker_and_returns_figures(tmp_path):
     dataset_file.write_text("amount\n3\n4\n", encoding="utf-8")
     code = (
         "import json\n"
-        "import pandas as pd\n"
-        "data = pd.read_csv('/data/sample.csv')\n"
-        "print(json.dumps([{'label': 'Total', 'value': int(data['amount'].sum()), "
-        "'unit': 'amount'}]))"
+        "print(json.dumps({'figures': [{'label': 'Total', "
+        "'value': int(df['amount'].sum()), 'unit': 'amount'}]}))"
     )
     provider = ScriptedFakeProvider([
         json.dumps({"type": "code", "code": code}),

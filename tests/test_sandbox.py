@@ -51,7 +51,20 @@ value = object.__class__
 
 
 def test_ast_check_allows_regular_data_analysis_code():
-    assert check_code("import pandas as pd\nprint(pd.DataFrame({'x': [1]}))") == []
+    code = (
+        "import pandas as pd\n"
+        "import numpy as np\n"
+        "import json\n"
+        "import math\n"
+        "from datetime import date\n"
+        "print(pd.DataFrame({'x': [1]}))"
+    )
+    assert check_code(code) == []
+
+
+def test_ast_check_rejects_imports_outside_the_allow_list():
+    assert check_code("import matplotlib.pyplot as plt")
+    assert check_code("from . import helper")
 
 
 @pytest.mark.docker

@@ -32,3 +32,13 @@
 - Changed: added analyst agent flow, response/figure validation, and focused tests
 - Tests: pytest -q 62 passed; ruff check . clean
 - Left open: analyst_system.txt intentionally absent for user-authored prompt
+
+## 18-12-2026 - analyst contract audit
+- Changed: none; Stage 1 was read-only
+- Tests: not run; read-only audit
+- Left open: approved code-side fixes applied in Stage 2
+
+## 18-12-2026 - analyst sandbox contract alignment
+- Changed: analyst schemas, Parquet df preload, stdout validation, AST import allow-list, pyarrow image pin, tests
+- Tests: pytest -q 69 passed; ruff check . passed; Docker image rebuilt
+- Left open: update user-owned prompt separately to match the finalized contract
