@@ -14,10 +14,19 @@ QUESTION_FILES = {
     "q002": ROOT / "eval" / "questions.yaml",
     "q003": ROOT / "eval" / "questions.yaml",
     "q004": ROOT / "eval" / "questions.yaml",
+    "q006": ROOT / "eval" / "questions.yaml",
+    "q007": ROOT / "eval" / "questions.yaml",
+    "q008": ROOT / "eval" / "questions.yaml",
     "q009": ROOT / "eval" / "questions.yaml",
+    "q010": ROOT / "eval" / "questions.yaml",
     "h001": ROOT / "eval" / "questions_hr.yaml",
+    "h002": ROOT / "eval" / "questions_hr.yaml",
     "h003": ROOT / "eval" / "questions_hr.yaml",
     "h004": ROOT / "eval" / "questions_hr.yaml",
+    "h005": ROOT / "eval" / "questions_hr.yaml",
+    "h006": ROOT / "eval" / "questions_hr.yaml",
+    "h007": ROOT / "eval" / "questions_hr.yaml",
+    "h008": ROOT / "eval" / "questions_hr.yaml",
 }
 
 QUERIES = {
@@ -33,8 +42,29 @@ QUERIES = {
         'WHERE "Region" = \'West\' '
         'AND EXTRACT(YEAR FROM strptime("Order Date", ?)) = 2017'
     ),
+    "q006": (
+        'SELECT EXTRACT(YEAR FROM strptime("Order Date", ?))::INTEGER AS order_year, '
+        'SUM("Sales") AS total_sales FROM superstore GROUP BY order_year '
+        'ORDER BY total_sales DESC, order_year ASC LIMIT 3'
+    ),
+    "q007": (
+        'WITH yearly_sales AS ('
+        'SELECT EXTRACT(YEAR FROM strptime("Order Date", ?))::INTEGER AS order_year, '
+        'SUM("Sales") AS total_sales FROM superstore GROUP BY order_year) '
+        'SELECT 100.0 * ('
+        'MAX(total_sales) FILTER (WHERE order_year = 2017) - '
+        'MAX(total_sales) FILTER (WHERE order_year = 2016)) / '
+        'NULLIF(MAX(total_sales) FILTER (WHERE order_year = 2016), 0) '
+        'FROM yearly_sales'
+    ),
+    "q008": (
+        'SELECT "Sub-Category", SUM("Profit") AS total_profit FROM superstore '
+        'GROUP BY "Sub-Category" ORDER BY total_profit DESC, "Sub-Category" ASC LIMIT 3'
+    ),
     "q009": 'SELECT COUNT(*) FROM superstore WHERE "Profit" < 0',
+    "q010": 'SELECT COUNT(DISTINCT "Customer ID") FROM superstore',
     "h001": "SELECT COUNT(*) FROM hr",
+    "h002": 'SELECT MEDIAN("Age") FROM hr',
     "h003": (
         'SELECT 100.0 * COUNT(*) FILTER (WHERE "Attrition" = \'Yes\') '
         "/ NULLIF(COUNT(*), 0) FROM hr"
@@ -42,7 +72,25 @@ QUERIES = {
     "h004": (
         'SELECT AVG("MonthlyIncome") FROM hr WHERE "Department" = \'Sales\''
     ),
+    "h005": (
+        'SELECT "JobRole", AVG("MonthlyIncome") AS average_income FROM hr '
+        'GROUP BY "JobRole" ORDER BY average_income DESC, "JobRole" ASC LIMIT 3'
+    ),
+    "h006": (
+        'SELECT COUNT(*) FROM hr WHERE "OverTime" = \'Yes\' AND "Attrition" = \'Yes\''
+    ),
+    "h007": (
+        'SELECT AVG("YearsAtCompany") FROM hr WHERE "Attrition" = \'Yes\''
+    ),
+    "h008": (
+        'SELECT 100.0 * COUNT(*) FILTER ('
+        'WHERE "Department" = \'Research & Development\' AND "Attrition" = \'Yes\') / '
+        'NULLIF(COUNT(*) FILTER ('
+        'WHERE "Department" = \'Research & Development\'), 0) FROM hr'
+    ),
 }
+TOP_THREE_IDS = {"q006", "q008", "h005"}
+DATE_QUERY_IDS = {"q004", "q006", "q007"}
 
 
 def load_questions(question_files: dict[str, Path]) -> dict[str, str]:
@@ -65,6 +113,7 @@ def run_checks(
     hr: pd.DataFrame,
     questions: dict[str, str],
     date_format: str,
+    top_rows: dict[str, list[tuple[Any, ...]]] | None = None,
 ) -> list[tuple[str, str, str, Any]]:
     """Run selected independent SQL checks against the supplied dataframes."""
     results = []
@@ -73,8 +122,15 @@ def run_checks(
         connection.register("hr", hr)
         for question_id, question in questions.items():
             sql = QUERIES[question_id]
-            parameters = [date_format] if question_id == "q004" else []
-            result = connection.execute(sql, parameters).fetchone()[0]
+            parameters = [date_format] if question_id in DATE_QUERY_IDS else []
+            cursor = connection.execute(sql, parameters)
+            if question_id in TOP_THREE_IDS:
+                rows = cursor.fetchall()
+                if top_rows is not None:
+                    top_rows[question_id] = rows
+                result = rows[0][0] if rows else None
+            else:
+                result = cursor.fetchone()[0]
             results.append((question_id, question, sql, result))
     return results
 
@@ -92,14 +148,19 @@ def main() -> None:
     superstore = pd.read_csv(ROOT / "data" / "raw" / "superstore.csv", encoding="latin-1")
     hr = pd.read_csv(ROOT / "data" / "raw" / "hr_attrition.csv", encoding="utf-8-sig")
 
+    top_rows: dict[str, list[tuple[Any, ...]]] = {}
     for question_id, question, sql, result in run_checks(
-        superstore, hr, questions, args.date_format
+        superstore, hr, questions, args.date_format, top_rows
     ):
         print(f"{question_id}: {question}")
         print(f"SQL: {sql}")
-        if question_id == "q004":
+        if question_id in DATE_QUERY_IDS:
             print(f"Parameters: {[args.date_format]!r}")
         print(f"Result: {result}")
+        if question_id in TOP_THREE_IDS:
+            print("Top 3:")
+            for candidate, value in top_rows[question_id]:
+                print(f"  {candidate}: {value}")
         print()
 
 

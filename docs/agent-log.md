@@ -52,3 +52,8 @@
 - Changed: shared dotenv key loading, model and spend preflight, provider error handling, free dry-run, summary recording gate
 - Tests: pytest -q 106 passed; ruff check . passed; key availability check returned True
 - Left open: Gemini adapter temperature remains unavailable; adapter unchanged
+
+## 18-12-2026 - DuckDB crosscheck expansion
+- Changed: added independent SQL checks for nine question IDs and top-three ranking details
+- Tests: pytest -q 107 passed; ruff check . passed
+- Left open: none

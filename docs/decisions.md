@@ -1,1 +1,2 @@
 - Sandbox image uses Python 3.11 with pinned pandas/numpy/duckdb; host venv uses 3.12. If a benchmark answer differs oddly, check library versions first. Plan: align the image to 3.12 later.
+- 2026-12-18: Sandbox image uses Python 3.11 while the host uses 3.12. Ground truth (host) and analyst code (sandbox) may use slightly different pandas versions. Plan: align the image to 3.12 later.
