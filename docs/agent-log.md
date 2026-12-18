@@ -42,3 +42,13 @@
 - Changed: analyst schemas, Parquet df preload, stdout validation, AST import allow-list, pyarrow image pin, tests
 - Tests: pytest -q 69 passed; ruff check . passed; Docker image rebuilt
 - Left open: update user-owned prompt separately to match the finalized contract
+
+## 18-12-2026 - benchmark runner
+- Changed: added benchmark CLI, pure scoring module, FakeProvider tests, and ground-truth coverage check
+- Tests: pytest -q 87 passed; ruff check . passed
+- Left open: Gemini adapter does not expose temperature; internal retries keep its existing backoff
+
+## 18-12-2026 - benchmark preflight and error handling
+- Changed: shared dotenv key loading, model and spend preflight, provider error handling, free dry-run, summary recording gate
+- Tests: pytest -q 106 passed; ruff check . passed; key availability check returned True
+- Left open: Gemini adapter temperature remains unavailable; adapter unchanged

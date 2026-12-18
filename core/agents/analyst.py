@@ -1,7 +1,6 @@
 """Profile datasets, request analysis code, and run it in the Docker sandbox."""
 
 import json
-import os
 import tempfile
 from pathlib import Path
 from typing import Annotated, Literal
@@ -12,7 +11,13 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from core.ingest import load_table, profile, save_working_copy
 from core.llm import FakeProvider, GeminiProvider, Provider
-from core.llm.client import DEFAULT_CACHE_DIR, DEFAULT_MODELS_FILE, DEFAULT_SPEND_FILE, LLMClient
+from core.llm.client import (
+    DEFAULT_CACHE_DIR,
+    DEFAULT_MODELS_FILE,
+    DEFAULT_SPEND_FILE,
+    LLMClient,
+    load_api_key,
+)
 from core.sandbox.ast_check import check_code
 from core.sandbox.runner import SandboxResult, run_code
 
@@ -174,7 +179,7 @@ class AnalystAgent:
             provider_registry={
                 "fake": FakeProvider(),
                 "gemini": GeminiProvider(
-                    api_key_loader=lambda: os.environ.get("GEMINI_API_KEY"),
+                    api_key_loader=lambda: load_api_key("gemini"),
                     models_file=self.models_file,
                 ),
             },
