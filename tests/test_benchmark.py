@@ -90,6 +90,9 @@ def test_cli_accepts_all_requested_options():
         "--label",
         "smoke",
         "--record",
+        "--variant",
+        "superstore_format_noise",
+        "--compare",
     ])
 
     assert args.dataset == "hr"
@@ -100,6 +103,52 @@ def test_cli_accepts_all_requested_options():
     assert args.resume == Path("previous.json")
     assert args.label == "smoke"
     assert args.record
+    assert args.variant == "superstore_format_noise"
+    assert args.compare
+
+
+def test_variant_selects_manifest_file_and_rejects_mismatched_dataset(
+    monkeypatch, tmp_path
+):
+    runtime = _synthetic_runtime(tmp_path, [_question("q001")])
+    hr_config = tmp_path / "hr-questions.yaml"
+    hr_config.write_text(json.dumps({
+        "dataset": "hr",
+        "raw_file": "hr.csv",
+        "default_tolerance_rel": 0.005,
+        "questions": [_question("h001")],
+    }), encoding="utf-8")
+    hr_runtime = run_benchmark.DatasetRuntime(
+        config_file=hr_config,
+        load_ground_truth=runtime.load_ground_truth,
+        ground_truth={"h001": lambda df: int(df["value"].sum())},
+    )
+    monkeypatch.setattr(
+        run_benchmark,
+        "DATASET_RUNTIMES",
+        {"superstore": runtime, "hr": hr_runtime},
+    )
+    messy_dir = tmp_path / "messy"
+    messy_dir.mkdir()
+    messy_file = messy_dir / "synthetic_format_noise.csv"
+    messy_file.write_text("value\n2\n", encoding="utf-8")
+    manifest_file = tmp_path / "manifest.json"
+    manifest_file.write_text(json.dumps({
+        "variants": {
+            "format_noise": {
+                "source": "synthetic.csv",
+                "file": messy_file.name,
+            },
+        },
+    }), encoding="utf-8")
+    monkeypatch.setattr(run_benchmark, "MESSY_DIRECTORY", messy_dir)
+    monkeypatch.setattr(run_benchmark, "MESSY_MANIFEST_FILE", manifest_file)
+
+    cases = run_benchmark._question_cases("superstore", "format_noise")
+    assert cases[0].raw_file == messy_file
+    assert cases[0].variant == "format_noise"
+    with pytest.raises(ValueError, match="does not match --dataset 'hr'"):
+        run_benchmark._question_cases("hr", "format_noise")
 
 
 def test_dry_run_resume_skips_previously_scored_questions(monkeypatch, tmp_path):
@@ -137,6 +186,7 @@ def test_dry_run_resume_skips_previously_scored_questions(monkeypatch, tmp_path)
     )
     first_results = json.loads(first_path.read_text(encoding="utf-8"))["results"]
     assert first_results[0]["status"] == "wrongly_refused"
+    assert first_results[0]["variant"] == "clean"
     assert first_results[0]["cost"] == 0
     assert providers[0].calls == 1
     assert not (tmp_path / "spend.json").exists()
@@ -429,8 +479,8 @@ def test_summary_recording_policy(options, expected):
     ) is expected
 
 
-def test_record_flag_overrides_summary_recording_policy():
-    assert run_benchmark._should_record_summary(
+def test_record_flag_cannot_override_summary_recording_policy():
+    assert not run_benchmark._should_record_summary(
         explicitly_requested=True,
         dry_run=True,
         limit=1,
@@ -439,7 +489,7 @@ def test_record_flag_overrides_summary_recording_policy():
     )
 
 
-def test_record_flag_appends_summary_only(monkeypatch, tmp_path):
+def test_partial_dry_run_does_not_append_summary_even_with_record(monkeypatch, tmp_path):
     _configure_dry_run(monkeypatch, tmp_path, [_question("q001")])
     summary_file = tmp_path / "docs" / "results.md"
     run_benchmark.run_benchmark(
@@ -451,12 +501,90 @@ def test_record_flag_appends_summary_only(monkeypatch, tmp_path):
         summary_file=summary_file,
     )
 
+    assert not summary_file.exists()
+
+
+def test_full_real_run_appends_variant_and_retry_summary_without_network(
+    monkeypatch, tmp_path
+):
+    _configure_dry_run(monkeypatch, tmp_path, [_question("q001")])
+    summary_file = tmp_path / "docs" / "results.md"
+
+    class TestRecorder:
+        attempts = 0
+        input_tokens = 0
+        output_tokens = 0
+        cost = 0
+        generated_code = None
+        assumptions = []
+
+        def reset_question(self):
+            self.attempts = 2
+
+    class TestAgent:
+        def run(self, _path, _question):
+            return RefusalResponse(type="refusal", message="Not answering")
+
+    monkeypatch.setattr(
+        run_benchmark,
+        "_prepare_agent",
+        lambda *_args, **_kwargs: (TestAgent(), TestRecorder()),
+    )
+    run_benchmark.run_benchmark(
+        dataset="superstore",
+        results_directory=tmp_path / "results",
+        summary_file=summary_file,
+    )
+
     content = summary_file.read_text(encoding="utf-8")
-    assert "Benchmark summary" in content
-    assert "Model: fake-small; label: dry-run" in content
-    assert "q001" in content
-    assert "expected" not in content
-    assert "generated_code" not in content
+    assert "Benchmark summary (variant: clean)" in content
+    assert "variant: clean; label: unlabeled" in content
+    assert "Attempts > 1: 1/1 (100.00%)" in content
+
+
+def test_compare_reads_saved_results_without_model_or_provider_setup(
+    monkeypatch, tmp_path, capsys
+):
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    (results_dir / "clean.json").write_text(json.dumps({
+        "dataset": "superstore",
+        "results": [
+            {"id": "q001", "status": "correct", "attempts": 2},
+            {"id": "q002", "status": "wrong_answer", "attempts": 1},
+        ],
+    }), encoding="utf-8")
+    (results_dir / "messy.json").write_text(json.dumps({
+        "dataset": "superstore",
+        "variant": "superstore_format_noise",
+        "results": [
+            {
+                "id": "q001",
+                "dataset": "superstore",
+                "variant": "superstore_format_noise",
+                "status": "correct",
+                "attempts": 1,
+            },
+        ],
+    }), encoding="utf-8")
+    monkeypatch.setattr(run_benchmark, "RESULTS_DIRECTORY", results_dir)
+    monkeypatch.setattr(
+        run_benchmark,
+        "_load_models",
+        lambda *_args, **_kwargs: pytest.fail("--compare must not load models"),
+    )
+    monkeypatch.setattr(
+        run_benchmark,
+        "load_api_key",
+        lambda *_args, **_kwargs: pytest.fail("--compare must not load API keys"),
+    )
+
+    assert run_benchmark.main(["--compare"]) == 0
+    output = capsys.readouterr().out
+    assert "clean" in output
+    assert "superstore_format_noise" in output
+    assert "50.00%" in output
+    assert "1/2 (50.00%)" in output
 
 
 def test_model_preflight_rejects_unknown_model_without_key_lookup(monkeypatch):

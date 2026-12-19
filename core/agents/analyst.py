@@ -211,6 +211,7 @@ class AnalystAgent:
         payload = {
             "question": question,
             "profile": masked_profile,
+            "source_file_name": source.name,
             "dataset_path": "/data/table.parquet",
         }
         messages = [

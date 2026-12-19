@@ -68,6 +68,28 @@ def test_refusal_uses_default_model_and_only_sends_masked_profile(tmp_path):
     assert "/data/table.parquet" in model_input
 
 
+def test_variant_file_name_and_profile_come_from_selected_file(tmp_path):
+    dataset_file = tmp_path / "superstore_format_noise.csv"
+    dataset_file.write_text(
+        "email,amount\nmessy.person@example.com,99\n",
+        encoding="utf-8",
+    )
+    provider = ScriptedFakeProvider([
+        '{"type":"refusal","message":"Cannot answer this question."}',
+    ])
+
+    make_agent(tmp_path, provider).run(dataset_file, "Summarize the amounts")
+
+    model_input = provider.messages_seen[0][0]["content"]
+    payload = json.loads(model_input.split("\n\n", 1)[1])
+    assert payload["source_file_name"] == "superstore_format_noise.csv"
+    assert payload["profile"]["row_count"] == 1
+    amount = next(column for column in payload["profile"]["columns"] if column["name"] == "amount")
+    assert amount["min_value"] == 99
+    assert "messy.person@example.com" not in model_input
+    assert "messy.person@example.com" not in json.dumps(payload["profile"])
+
+
 def test_clarifying_question_response_is_validated_and_returned(tmp_path):
     dataset_file = tmp_path / "sample.csv"
     dataset_file.write_text("value\n1\n", encoding="utf-8")

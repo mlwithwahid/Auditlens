@@ -57,3 +57,13 @@
 - Changed: added independent SQL checks for nine question IDs and top-three ranking details
 - Tests: pytest -q 107 passed; ruff check . passed
 - Left open: none
+
+## 18-12-2026 - messy benchmark variants
+- Changed: added deterministic generator and synthetic tests; generated ignored files in data/messy/
+- Tests: pytest -q 110 passed; ruff check . passed; all 17 answerable results preserved after normalization
+- Left open: benchmark runner variant selection remains a plan only
+
+## 18-12-2026 - benchmark variant runs and comparison
+- Changed: variant-aware benchmark inputs, source filename/profile handling, saved-results comparison, and mocked tests
+- Tests: pytest -q 114 passed; ruff check . passed
+- Left open: none
