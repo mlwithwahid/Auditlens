@@ -2,7 +2,7 @@ import json
 
 import pytest
 from google.genai.errors import APIError
-from httpx2 import TimeoutException
+from httpx2 import ConnectError, TimeoutException
 
 from core.llm import (
     Completion,
@@ -247,6 +247,23 @@ def test_timeout_error_after_two_retries(monkeypatch):
             "gemini-3.8-flash",
         )
 
+    assert len(mock_client.models.calls) == 3
+    assert mock_client.closed
+
+
+def test_connect_error_retries_twice_then_propagates(monkeypatch):
+    connect_error = ConnectError("connection dropped")
+    mock_client = MockClient([connect_error, connect_error, connect_error])
+    monkeypatch.setattr("core.llm.gemini.genai.Client", lambda **kwargs: mock_client)
+    monkeypatch.setattr("core.llm.gemini.time.sleep", lambda _: None)
+
+    with pytest.raises(ConnectError) as raised:
+        GeminiProvider(api_key_loader=lambda: "test-key").complete(
+            [{"role": "user", "content": "question"}],
+            "gemini-3.8-flash",
+        )
+
+    assert raised.value is connect_error
     assert len(mock_client.models.calls) == 3
     assert mock_client.closed
 

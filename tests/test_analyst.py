@@ -90,6 +90,30 @@ def test_variant_file_name_and_profile_come_from_selected_file(tmp_path):
     assert "messy.person@example.com" not in json.dumps(payload["profile"])
 
 
+def test_cleaning_precedes_profile_and_summary_reaches_analyst(tmp_path):
+    dataset_file = tmp_path / "synthetic.csv"
+    dataset_file.write_text(
+        ' Region ,Amount\n NORTH ,"$1,234.50"\n north ,"$2,000.00"\n',
+        encoding="utf-8",
+    )
+    provider = ScriptedFakeProvider([
+        '{"type":"refusal","message":"Cannot answer this question."}',
+    ])
+
+    make_agent(tmp_path, provider).run(dataset_file, "Summarize sales")
+
+    payload = json.loads(provider.messages_seen[0][0]["content"].split("\n\n", 1)[1])
+    profile_payload = payload["profile"]
+    amount = next(column for column in profile_payload["columns"] if column["name"] == "Amount")
+    region = next(column for column in profile_payload["columns"] if column["name"] == "Region")
+    assert amount["inferred_type"] == "float"
+    assert amount["min_value"] == 1234.5
+    assert region["samples"] == ["north"]
+    assert any("strip_whitespace" in line for line in profile_payload["cleaning_summary"])
+    assert any("currency_to_float" in line for line in profile_payload["cleaning_summary"])
+    assert any("normalize_case" in line for line in profile_payload["cleaning_summary"])
+
+
 def test_clarifying_question_response_is_validated_and_returned(tmp_path):
     dataset_file = tmp_path / "sample.csv"
     dataset_file.write_text("value\n1\n", encoding="utf-8")

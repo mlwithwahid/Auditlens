@@ -72,3 +72,13 @@
 - Changed: corrected latency and status summaries; added offline failure reports and mocked tests
 - Tests: pytest -q 122 passed; ruff check . passed
 - Left open: none
+
+## 19-12-2026 - benchmark result filtering and retries
+- Changed: run metadata, latest-full comparison, provider-error retry merge, refusal/failure reporting, variant column headers, Gemini ConnectError retries, and mocked tests
+- Tests: pytest -q 128 passed; ruff check . passed
+- Left open: none
+
+## 19-12-2026 - deterministic cleaning
+- Changed: allow-listed cleaning, Pydantic logs, analyst profile summary, benchmark cleaning ablation, and synthetic tests
+- Tests: pytest -q 135 passed; ruff check . passed
+- Left open: none

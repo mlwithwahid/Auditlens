@@ -9,6 +9,7 @@ import pandas as pd
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+from core.cleaning import CleaningLog, clean_table
 from core.ingest import load_table, profile, save_working_copy
 from core.llm import FakeProvider, GeminiProvider, Provider
 from core.llm.client import (
@@ -196,7 +197,7 @@ class AnalystAgent:
             raise ValueError(f"Analyst system prompt is empty: {self.prompt_file}.")
         return prompt
 
-    def run(self, dataset_file: str | Path, question: str) -> (
+    def run(self, dataset_file: str | Path, question: str, *, clean: bool = True) -> (
         AnalystResult | RefusalResponse | ClarifyingQuestionResponse
     ):
         prompt = self._load_prompt()
@@ -207,7 +208,17 @@ class AnalystAgent:
         if not source.is_file():
             raise ValueError(f"Dataset path is not a file: {source}")
         dataset = load_table(source)
-        masked_profile = profile(dataset).model_dump(mode="json")
+        cleaning_logs: list[CleaningLog] = []
+        if clean:
+            with tempfile.TemporaryDirectory(prefix="auditlens-cleaning-") as work_dir:
+                cleaning = clean_table(dataset, "analyst", work_dir)
+            dataset = cleaning.dataframe
+            cleaning_logs = cleaning.logs
+        masked_profile = profile(
+            dataset,
+            cleaning_logs=cleaning_logs,
+            cleaning_enabled=clean,
+        ).model_dump(mode="json")
         payload = {
             "question": question,
             "profile": masked_profile,

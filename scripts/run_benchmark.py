@@ -94,9 +94,10 @@ class BenchmarkPreflightError(RuntimeError):
 
 
 class ProviderCallError(RuntimeError):
-    def __init__(self, error_label: str) -> None:
+    def __init__(self, error_label: str, final_error: str | None = None) -> None:
         super().__init__(error_label)
         self.error_label = error_label
+        self.final_error = final_error or error_label
 
 
 class ProviderAuthenticationError(RuntimeError):
@@ -215,9 +216,14 @@ class CallRecorder:
                 ) from error
             status_code = getattr(error, "code", None)
             label = f"HTTP {status_code}" if status_code is not None else "APIError"
-            raise ProviderCallError(label) from error
+            lines = str(error).splitlines()
+            message = lines[0] if lines and lines[0] else label
+            raise ProviderCallError(label, message) from error
         except Exception as error:
-            raise ProviderCallError(type(error).__name__) from error
+            label = type(error).__name__
+            lines = str(error).splitlines()
+            message = lines[0] if lines and lines[0] else label
+            raise ProviderCallError(label, message) from error
         self.input_tokens += completion.input_tokens
         self.output_tokens += completion.output_tokens
         if not self.free_mode:
@@ -255,20 +261,57 @@ def _read_yaml(path: Path) -> dict[str, Any]:
     return payload
 
 
-def _variant_file(variant: str, dataset: str, raw_file: str) -> Path:
+def _read_messy_manifest() -> dict[str, Any]:
     if not MESSY_MANIFEST_FILE.is_file():
         raise FileNotFoundError(f"Messy variant manifest not found: {MESSY_MANIFEST_FILE}")
     with MESSY_MANIFEST_FILE.open("r", encoding="utf-8") as source:
         manifest = json.load(source)
-    variants = manifest.get("variants") if isinstance(manifest, dict) else None
-    if not isinstance(variants, dict):
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("variants"), dict):
         raise ValueError(f"Invalid messy variant manifest: {MESSY_MANIFEST_FILE}")
+    return manifest
+
+
+def _variant_definition(variant: str) -> dict[str, Any]:
+    variants = _read_messy_manifest()["variants"]
     definition = variants.get(variant)
     if not isinstance(definition, dict):
         available = ", ".join(sorted(variants))
         raise ValueError(
             f"Unknown variant {variant!r}. Available variants: {available or 'none'}."
         )
+    return definition
+
+
+def _variant_columns(variant: str) -> list[str]:
+    definition = _variant_definition(variant)
+    transformations = definition.get("transformations")
+    if not isinstance(transformations, list):
+        raise ValueError(f"Invalid transformations for messy variant {variant!r}.")
+
+    columns: dict[str, None] = {}
+    for transformation in transformations:
+        if not isinstance(transformation, dict):
+            raise ValueError(f"Invalid transformation for messy variant {variant!r}.")
+        by_column = transformation.get("by_column")
+        if isinstance(by_column, dict):
+            for column in by_column:
+                if isinstance(column, str):
+                    columns[column] = None
+        column = transformation.get("column")
+        if isinstance(column, str):
+            columns[column] = None
+        listed_columns = transformation.get("columns")
+        if isinstance(listed_columns, list):
+            for listed_column in listed_columns:
+                if isinstance(listed_column, str):
+                    columns[listed_column] = None
+        if transformation.get("name") == "order_date_text_format":
+            columns["Order Date"] = None
+    return list(columns)
+
+
+def _variant_file(variant: str, dataset: str, raw_file: str) -> Path:
+    definition = _variant_definition(variant)
     source_name = definition.get("source")
     filename = definition.get("file")
     if (
@@ -285,6 +328,15 @@ def _variant_file(variant: str, dataset: str, raw_file: str) -> Path:
             f"--dataset {dataset!r} ({dataset_source!r})."
         )
     return MESSY_DIRECTORY / filename
+
+
+def _print_variant_header(variant: str) -> None:
+    if variant == "clean":
+        print("Benchmark run (variant: clean; columns touched: none)")
+        return
+    columns = _variant_columns(variant)
+    column_text = ", ".join(columns) if columns else "none recorded"
+    print(f"Benchmark run (variant: {variant}; columns touched: {column_text})")
 
 
 def _question_cases(dataset: str, variant: str | None = None) -> list[QuestionCase]:
@@ -525,6 +577,8 @@ def _make_record(
     extra_figures: bool = False,
     provider_error: str | None = None,
     final_error: str | None = None,
+    refusal_message: str | None = None,
+    clarifying_question: str | None = None,
 ) -> dict[str, object]:
     return {
         "id": case.question_id,
@@ -543,7 +597,9 @@ def _make_record(
         "assumptions": list(assumptions),
         "extra_figures": extra_figures,
         "provider_error": provider_error,
-        "final_error": final_error,
+        "final_error": final_error[:200] if final_error is not None else None,
+        "refusal_message": refusal_message,
+        "clarifying_question": clarifying_question,
     }
 
 
@@ -552,7 +608,7 @@ def _last_attempt_error(error: AnalystExecutionError) -> str:
     marker = "Last error: "
     if marker in message:
         message = message.rsplit(marker, 1)[-1]
-    return message.splitlines()[0][:120]
+    return message.splitlines()[0][:200]
 
 
 def _run_case(
@@ -560,6 +616,7 @@ def _run_case(
     agent: AnalystAgent,
     recorder: CallRecorder,
     expected: object,
+    clean: bool = True,
 ) -> dict[str, object]:
     if not case.raw_file.is_file():
         raise FileNotFoundError(f"Benchmark dataset file not found: {case.raw_file}")
@@ -569,8 +626,14 @@ def _run_case(
     forced_status: ScoreStatus | None = None
     provider_error: str | None = None
     final_error: str | None = None
+    refusal_message: str | None = None
+    clarifying_question: str | None = None
     try:
-        response = agent.run(case.raw_file, str(case.question["question"]))
+        response = agent.run(
+            case.raw_file,
+            str(case.question["question"]),
+            clean=clean,
+        )
     except SpendLimitError:
         forced_status = "budget_stopped"
         final_error = "Spend limit reached."
@@ -581,7 +644,7 @@ def _run_case(
     except ProviderCallError as error:
         forced_status = "provider_error"
         provider_error = error.error_label
-        final_error = error.error_label
+        final_error = error.final_error
     except AnalystExecutionError as error:
         forced_status = "sandbox_error" if _is_sandbox_failure(error) else "invalid_output"
         final_error = _last_attempt_error(error)
@@ -624,6 +687,10 @@ def _run_case(
             expected=expected,
             tolerance=case.tolerance,
         )
+        if isinstance(response, RefusalResponse):
+            refusal_message = response.message
+        elif isinstance(response, ClarifyingQuestionResponse):
+            clarifying_question = response.question
     else:
         raise RuntimeError("Analyst run returned no response and no classified error.")
 
@@ -649,6 +716,8 @@ def _run_case(
         extra_figures=outcome.extra_figures,
         provider_error=provider_error,
         final_error=final_error,
+        refusal_message=refusal_message,
+        clarifying_question=clarifying_question,
     )
 
 
@@ -659,6 +728,7 @@ def _read_resume(
     *,
     dataset: str,
     variant: str,
+    clean: bool,
 ) -> dict[str, dict[str, object]]:
     with path.open("r", encoding="utf-8") as source:
         payload = json.load(source)
@@ -670,6 +740,8 @@ def _read_resume(
         raise ValueError("Resume file dry-run mode does not match the selected mode.")
     if payload.get("variant", "clean") != variant:
         raise ValueError("Resume file variant does not match the selected variant.")
+    if payload.get("clean_on", False) is not clean:
+        raise ValueError("Resume file cleaning mode does not match the selected mode.")
 
     records: dict[str, dict[str, object]] = {}
     for record in payload["results"]:
@@ -721,6 +793,7 @@ def _summarize(records: Sequence[Mapping[str, object]]) -> dict[str, object]:
     attempted = [record for record in records if record["status"] != "budget_stopped"]
     total = len(evaluated)
     correct = sum(record["status"] == "correct" for record in evaluated)
+    provider_error_count = sum(record["status"] == "provider_error" for record in records)
     attempted_count = sum(int(record.get("attempts", 0)) > 0 for record in records)
     retried_count = sum(int(record.get("attempts", 0)) > 1 for record in records)
     category_counts: dict[str, list[int]] = defaultdict(lambda: [0, 0])
@@ -745,7 +818,13 @@ def _summarize(records: Sequence[Mapping[str, object]]) -> dict[str, object]:
     }
     latency_values = [_latency_seconds(record) for record in attempted]
     summary: dict[str, object] = {
-        "accuracy": correct / total if total else None,
+        "accuracy": correct / len(records) if records else None,
+        "accuracy_excluding_provider_errors": (
+            correct / (len(records) - provider_error_count)
+            if len(records) > provider_error_count
+            else None
+        ),
+        "provider_error_count": provider_error_count,
         "accuracy_by_category": {
             category: {"correct": values[1], "total": values[0],
                        "accuracy": values[1] / values[0]}
@@ -795,7 +874,12 @@ def _format_status_rate(summary: Mapping[str, object], status: str) -> str:
 
 def _print_summary(summary: Mapping[str, object], variant: str) -> None:
     print(f"Benchmark summary (variant: {variant})")
-    print(f"Accuracy overall: {_format_rate(summary['accuracy'])}")
+    print(f"Accuracy (all questions): {_format_rate(summary['accuracy'])}")
+    print(
+        "Accuracy (excluding provider_error): "
+        f"{_format_rate(summary['accuracy_excluding_provider_errors'])} "
+        f"(provider_error count: {summary['provider_error_count']})"
+    )
     print("Accuracy by category:")
     category_summary = summary["accuracy_by_category"]
     if isinstance(category_summary, dict):
@@ -857,8 +941,11 @@ def _summary_markdown(
     return (
         f"## {date_text} - Benchmark summary (variant: {variant})\n"
         f"- Model: {model}; variant: {variant}; label: {label}\n"
-        f"- Accuracy: {_format_rate(summary['accuracy'])} "
-        f"({summary['correct_questions']}/{summary['scored_questions']}); "
+        f"- Accuracy (all questions): {_format_rate(summary['accuracy'])}; "
+        f"excluding provider_error: "
+        f"{_format_rate(summary['accuracy_excluding_provider_errors'])} "
+        f"(provider_error count: {summary['provider_error_count']}); "
+        f"({summary['correct_questions']}/{summary['total_questions']} questions); "
         f"by category: {category_text}\n"
         f"- Statuses (count/all questions, ids): {status_text}\n"
         f"- Total cost: ${float(summary['total_cost']):.8f}; "
@@ -906,6 +993,8 @@ def _failure_results_path(
             raise FileNotFoundError(f"No saved benchmark results found in {results_directory}.")
         return max(paths, key=lambda path: path.stat().st_mtime)
     path = Path(results_file)
+    if not path.is_file() and not path.is_absolute():
+        path = results_directory / path
     if not path.is_file():
         raise FileNotFoundError(f"Benchmark results file not found: {path}")
     return path
@@ -941,12 +1030,18 @@ def _print_failures(
         status = record.get("status", "unknown")
         attempts = record.get("attempts", 0)
         error = record.get("final_error") or record.get("provider_error") or "not recorded"
-        error_line = str(error).splitlines()[0][:120]
+        error_line = str(error).splitlines()[0][:200]
+        reply_lines = []
+        for field in ("refusal_message", "clarifying_question"):
+            reply = record.get(field)
+            if isinstance(reply, str):
+                reply_lines.append(f"{field}={json.dumps(reply, ensure_ascii=False)}")
+        reply_text = f" | {' | '.join(reply_lines)}" if reply_lines else ""
         print(
             f"{question_id} | {status} | got={_failure_value(record.get('got'))} "
             f"vs expected={_failure_value(record.get('expected'))} | "
             f"attempts={attempts} | error={error_line} | "
-            f"error_category={_error_category(error_line)}"
+            f"error_category={_error_category(error_line)}{reply_text}"
         )
 
 
@@ -969,7 +1064,8 @@ def _compare_results(results_directory: Path | None = None) -> None:
         print(f"No saved benchmark results found in {results_directory}.")
         return
 
-    grouped: dict[tuple[str, str], dict[str, object]] = {}
+    latest_by_group: dict[tuple[str, str, bool], tuple[float, str, dict[str, object]]] = {}
+    unknown_files: list[str] = []
     for path in files:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -977,12 +1073,30 @@ def _compare_results(results_directory: Path | None = None) -> None:
             raise ValueError(f"Invalid JSON in benchmark result {path}.") from error
         if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
             raise ValueError(f"Benchmark result has no results list: {path}")
+        if (
+            payload.get("run_kind") not in {"dry_run", "partial", "full"}
+            or not isinstance(payload.get("provider_error_count"), int)
+            or isinstance(payload.get("provider_error_count"), bool)
+            or payload.get("provider_error_count") < 0
+        ):
+            unknown_files.append(path.name)
+            continue
+        if (
+            payload.get("run_kind") != "full"
+            or payload.get("dry_run") is not False
+            or payload.get("complete") is not True
+        ):
+            continue
         default_dataset = payload.get("dataset")
         default_variant = payload.get("variant", "clean")
         if not isinstance(default_dataset, str) or not isinstance(default_variant, str):
             raise ValueError(f"Invalid dataset or variant in benchmark result {path}.")
+        clean_on = payload.get("clean_on", False)
+        if not isinstance(clean_on, bool):
+            unknown_files.append(path.name)
+            continue
 
-        used_groups: set[tuple[str, str]] = set()
+        grouped_records: dict[tuple[str, str, bool], list[dict[str, object]]] = defaultdict(list)
         for record in payload["results"]:
             if not isinstance(record, dict):
                 raise ValueError(f"Invalid question record in benchmark result {path}.")
@@ -999,42 +1113,77 @@ def _compare_results(results_directory: Path | None = None) -> None:
                 or attempts < 0
             ):
                 raise ValueError(f"Invalid question record in benchmark result {path}.")
-            key = (dataset, variant)
-            stats = grouped.setdefault(key, {
-                "scored": 0,
-                "correct": 0,
-                "attempted": 0,
-                "retried": 0,
-                "files": set(),
-            })
-            if status not in {"budget_stopped", "provider_error"}:
-                stats["scored"] += 1
-                stats["correct"] += status == "correct"
-            if attempts > 0:
-                stats["attempted"] += 1
-            if attempts > 1:
-                stats["retried"] += 1
-            used_groups.add(key)
-        for key in used_groups:
-            grouped[key]["files"].add(path.name)
+            grouped_records[(dataset, variant, clean_on)].append(record)
 
-    headings = ("Dataset", "Variant", "Accuracy", "Attempts > 1", "Runs")
+        created_at = payload.get("created_at")
+        try:
+            timestamp = datetime.fromisoformat(str(created_at)).timestamp()
+        except (TypeError, ValueError, OverflowError):
+            timestamp = path.stat().st_mtime
+        for key, records in grouped_records.items():
+            provider_error_count = sum(
+                record["status"] == "provider_error" for record in records
+            )
+            questions = len(records)
+            correct = sum(record["status"] == "correct" for record in records)
+            attempted = sum(int(record.get("attempts", 0)) > 0 for record in records)
+            retried = sum(int(record.get("attempts", 0)) > 1 for record in records)
+            stats = {
+                "questions": questions,
+                "correct": correct,
+                "provider_error_count": provider_error_count,
+                "attempted": attempted,
+                "retried": retried,
+            }
+            candidate = (timestamp, path.name, stats)
+            if key not in latest_by_group or candidate[:2] > latest_by_group[key][:2]:
+                latest_by_group[key] = candidate
+
+    if unknown_files:
+        print(
+            "Note: excluded results with unknown run metadata "
+            "(missing or invalid run_kind/provider_error_count/clean_on): "
+            + ", ".join(unknown_files)
+        )
+    headings = (
+        "Dataset",
+        "Variant",
+        "Cleaning",
+        "Accuracy all",
+        "Accuracy excluding provider_error",
+        "Provider errors",
+        "Attempts > 1",
+        "Latest run",
+    )
     rows = []
-    for (dataset, variant), stats in sorted(grouped.items()):
-        scored = int(stats["scored"])
+    for (dataset, variant, clean_on), (_, filename, stats) in sorted(latest_by_group.items()):
+        questions = int(stats["questions"])
+        provider_error_count = int(stats["provider_error_count"])
         attempted = int(stats["attempted"])
         retried = int(stats["retried"])
-        accuracy = (
-            f"{int(stats['correct']) / scored * 100:.2f}%" if scored else "n/a"
+        correct = int(stats["correct"])
+        accuracy_all = (
+            f"{correct / questions * 100:.2f}%" if questions else "n/a"
+        )
+        accuracy_without_provider_errors = (
+            f"{correct / (questions - provider_error_count) * 100:.2f}%"
+            if questions > provider_error_count
+            else "n/a"
         )
         retry_rate = f"{retried / attempted * 100:.2f}%" if attempted else "n/a"
         rows.append((
             dataset,
             variant,
-            accuracy,
+            "on" if clean_on else "off",
+            accuracy_all,
+            accuracy_without_provider_errors,
+            str(provider_error_count),
             f"{retried}/{attempted} ({retry_rate})",
-            str(len(stats["files"])),
+            filename,
         ))
+    if not rows:
+        print("No full real benchmark runs found.")
+        return
     widths = [
         max([len(headings[index]), *(len(row[index]) for row in rows)])
         for index in range(len(headings))
@@ -1045,6 +1194,147 @@ def _compare_results(results_directory: Path | None = None) -> None:
         print(" | ".join(value.ljust(widths[index]) for index, value in enumerate(row)))
 
 
+def _retry_provider_errors(
+    results_file: str,
+    *,
+    results_directory: Path | None = None,
+) -> Path:
+    if results_directory is None:
+        results_directory = RESULTS_DIRECTORY
+    source_path = _failure_results_path(results_file, results_directory)
+    try:
+        source_payload = json.loads(source_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid JSON in benchmark result {source_path}.") from error
+    if not isinstance(source_payload, dict) or not isinstance(
+        source_payload.get("results"), list
+    ):
+        raise ValueError(f"Benchmark result has no results list: {source_path}")
+
+    source_records = source_payload["results"]
+    source_ids: set[str] = set()
+    record_datasets: set[str] = set()
+    for record in source_records:
+        if (
+            not isinstance(record, dict)
+            or not isinstance(record.get("id"), str)
+            or not isinstance(record.get("status"), str)
+        ):
+            raise ValueError(f"Invalid question record in benchmark result {source_path}.")
+        if record["id"] in source_ids:
+            raise ValueError(f"Duplicate question id in benchmark result {source_path}.")
+        source_ids.add(record["id"])
+        record_dataset = record.get("dataset", source_payload.get("dataset"))
+        if isinstance(record_dataset, str) and record_dataset in {"superstore", "hr"}:
+            record_datasets.add(record_dataset)
+        elif record_dataset != "all":
+            raise ValueError(f"Invalid dataset in benchmark result {source_path}.")
+    provider_errors = [
+        record for record in source_records if record.get("status") == "provider_error"
+    ]
+    if not provider_errors:
+        raise ValueError(f"No provider_error questions found in {source_path}.")
+
+    model = source_payload.get("model")
+    if not isinstance(model, str):
+        raise ValueError(f"Benchmark result has no valid model: {source_path}")
+    dataset = source_payload.get("dataset")
+    if not isinstance(dataset, str) or dataset not in {"superstore", "hr", "all"}:
+        if len(record_datasets) == 1:
+            dataset = next(iter(record_datasets))
+        elif record_datasets == {"superstore", "hr"}:
+            dataset = "all"
+        else:
+            raise ValueError(f"Benchmark result has no valid dataset: {source_path}")
+    variant = source_payload.get("variant", "clean")
+    if not isinstance(variant, str):
+        raise ValueError(f"Benchmark result has no valid variant: {source_path}")
+    clean_on = source_payload.get("clean_on", False)
+    if not isinstance(clean_on, bool):
+        raise ValueError(f"Benchmark result has an invalid cleaning mode: {source_path}")
+    if any(record.get("variant", variant) != variant for record in source_records):
+        raise ValueError(f"Benchmark result contains multiple variants: {source_path}")
+    retry_ids = [record.get("id") for record in provider_errors]
+    if any(not isinstance(question_id, str) for question_id in retry_ids):
+        raise ValueError(f"Invalid provider_error question id in {source_path}.")
+    if len(retry_ids) != len(set(retry_ids)):
+        raise ValueError(f"Duplicate provider_error question id in {source_path}.")
+
+    with tempfile.TemporaryDirectory(prefix="auditlens-benchmark-retry-") as temp_name:
+        temp_directory = Path(temp_name)
+        try:
+            retry_path = run_benchmark(
+                dataset=dataset,
+                variant=None if variant == "clean" else variant,
+                ids=retry_ids,
+                dry_run=False,
+                model=model,
+                clean=clean_on,
+                label=f"retry of {source_path.name}",
+                results_directory=temp_directory / "results",
+                summary_file=temp_directory / "summary.md",
+            )
+        except BenchmarkRunAbort as error:
+            retry_path = error.result_path
+        try:
+            retry_payload = json.loads(retry_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise ValueError(f"Could not read retried results from {retry_path}.") from error
+        if not isinstance(retry_payload, dict) or not isinstance(
+            retry_payload.get("results"), list
+        ):
+            raise ValueError(f"Retried benchmark result has no results list: {retry_path}")
+
+    merged_by_id = {
+        str(record["id"]): dict(record)
+        for record in source_records
+    }
+    retried_ids: set[str] = set()
+    for record in retry_payload["results"]:
+        if not isinstance(record, dict) or not isinstance(record.get("id"), str):
+            raise ValueError(f"Invalid retried question record in {retry_path}.")
+        if record["id"] not in retry_ids or record["id"] in retried_ids:
+            raise ValueError(f"Unexpected or duplicate question in retried results: {retry_path}")
+        retried_ids.add(record["id"])
+        merged_by_id[record["id"]] = record
+    merged_records = [
+        merged_by_id[str(record["id"])]
+        for record in source_records
+    ]
+    merged_payload = dict(source_payload)
+    merged_complete = (
+        source_payload.get("complete") is True
+        and len(merged_records) == len(source_records)
+        and all(record.get("status") != "budget_stopped" for record in merged_records)
+    )
+    merged_payload.update({
+        "created_at": datetime.now().astimezone().isoformat(),
+        "dry_run": False,
+        "clean_on": clean_on,
+        "complete": merged_complete,
+        "run_kind": (
+            "full"
+            if source_payload.get("run_kind") == "full" and merged_complete
+            else "partial"
+        ),
+        "provider_error_count": sum(
+            record.get("status") == "provider_error" for record in merged_records
+        ),
+        "retry_of": str(source_path),
+        "results": merged_records,
+        "summary": _summarize(merged_records),
+    })
+    results_directory.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().astimezone().strftime("%Y%m%dT%H%M%S%f%z")
+    result_path = results_directory / f"{timestamp}.json"
+    result_path.write_text(
+        json.dumps(merged_payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    print(f"Merged retry saved to {result_path} (source: {source_path})")
+    return result_path
+
+
 def run_benchmark(
     *,
     dataset: str = "all",
@@ -1052,6 +1342,7 @@ def run_benchmark(
     limit: int | None = None,
     ids: Sequence[str] | None = None,
     dry_run: bool = False,
+    clean: bool = True,
     model: str | None = None,
     resume: Path | None = None,
     label: str | None = None,
@@ -1071,6 +1362,7 @@ def run_benchmark(
     selected_cases = _select_cases(_question_cases(dataset, variant), ids, limit)
     if not selected_cases:
         raise ValueError("No benchmark questions selected.")
+    _print_variant_header(selected_variant)
 
     models = _load_models(DEFAULT_MODELS_FILE)
     selected_model = model or ("fake-small" if dry_run else _default_model(models))
@@ -1084,6 +1376,7 @@ def run_benchmark(
             dry_run,
             dataset=dataset,
             variant=selected_variant,
+            clean=clean,
         )
 
     record_by_id: dict[str, dict[str, object]] = {}
@@ -1172,7 +1465,7 @@ def run_benchmark(
                     sleep=sleep,
                 )
 
-            question_record = _run_case(case, agent, recorder, expected)
+            question_record = _run_case(case, agent, recorder, expected, clean)
             record_by_id[case.question_id] = question_record
             if question_record["status"] == "budget_stopped":
                 budget_stopped = True
@@ -1189,6 +1482,19 @@ def run_benchmark(
             if case.question_id in record_by_id
         ]
         summary = _summarize(records)
+        run_kind = (
+            "dry_run"
+            if dry_run
+            else (
+                "partial"
+                if limit is not None
+                or ids is not None
+                or len(records) != len(selected_cases)
+                or budget_stopped
+                or authentication_aborted
+                else "full"
+            )
+        )
         result_payload = {
             "created_at": datetime.now().astimezone().isoformat(),
             "dataset": dataset,
@@ -1202,6 +1508,11 @@ def run_benchmark(
                 or ("dry-run" if dry_run else "unlabeled")
             ),
             "dry_run": dry_run,
+            "clean_on": clean,
+            "run_kind": run_kind,
+            "provider_error_count": sum(
+                record["status"] == "provider_error" for record in records
+            ),
             "complete": (
                 len(records) == len(selected_cases)
                 and not budget_stopped
@@ -1277,9 +1588,18 @@ def build_parser() -> argparse.ArgumentParser:
     report_options = parser.add_mutually_exclusive_group()
     report_options.add_argument("--compare", action="store_true")
     report_options.add_argument("--failures", metavar="RESULTS_FILE_OR_LATEST")
+    report_options.add_argument(
+        "--retry-provider-errors",
+        metavar="RESULTS_FILE",
+    )
     parser.add_argument("--limit", type=_parse_limit)
     parser.add_argument("--ids", type=_parse_ids)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--no-clean",
+        action="store_true",
+        help="Disable deterministic cleaning before profiling and analysis.",
+    )
     parser.add_argument("--model")
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--label")
@@ -1289,6 +1609,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.retry_provider_errors:
+        try:
+            _retry_provider_errors(args.retry_provider_errors)
+        except (ValueError, FileNotFoundError, OSError, SpendLimitError) as error:
+            print(f"Provider-error retry failed: {error}", file=sys.stderr)
+            return 1
+        except BenchmarkPreflightError as error:
+            print(str(error), file=sys.stderr)
+            return 2
+        except BenchmarkRunAbort as error:
+            print(str(error), file=sys.stderr)
+            return 3
+        return 0
     if args.failures:
         try:
             _print_failures(args.failures)
@@ -1310,6 +1643,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             limit=args.limit,
             ids=args.ids,
             dry_run=args.dry_run,
+            clean=not args.no_clean,
             model=args.model,
             resume=args.resume,
             label=args.label,

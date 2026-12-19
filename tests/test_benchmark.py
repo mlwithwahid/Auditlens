@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 import yaml
 
-from core.agents import Figure, RefusalResponse
+from core.agents import ClarifyingQuestionResponse, Figure, RefusalResponse
 from core.llm.gemini import GeminiRateLimitError, GeminiTimeoutError, MissingAPIKeyError
 from core.llm.types import Completion
 from eval.ground_truth import GROUND_TRUTH, GROUND_TRUTH_HR
@@ -105,6 +105,11 @@ def test_cli_accepts_all_requested_options():
     assert args.record
     assert args.variant == "superstore_format_noise"
     assert args.compare
+    retry_args = run_benchmark.build_parser().parse_args([
+        "--retry-provider-errors",
+        "older-run.json",
+    ])
+    assert retry_args.retry_provider_errors == "older-run.json"
 
 
 def test_summary_uses_all_questions_for_status_rates_and_normalizes_latency(capsys):
@@ -139,11 +144,16 @@ def test_summary_uses_all_questions_for_status_rates_and_normalizes_latency(caps
     output = capsys.readouterr().out
     assert summary["invalid_output_rate"] == 0.2
     assert summary["provider_error_rate"] == 0.1
+    assert summary["accuracy"] == 0.2
+    assert summary["accuracy_excluding_provider_errors"] == pytest.approx(2 / 9)
+    assert summary["provider_error_count"] == 1
     assert summary["average_latency"] == 8
     assert "Invalid-output: 2/10 (20.0%); ids: q005, q006" in output
     assert "Provider-error: 1/10 (10.0%); ids: q008" in output
     assert "Average latency: 8.0s" in output
     assert "Budget-stopped: 1/10 (10.0%); ids: q009" in output
+    assert "Accuracy (all questions): 20.00%" in output
+    assert "Accuracy (excluding provider_error): 22.22% (provider_error count: 1)" in output
 
 
 def test_legacy_millisecond_latency_prints_seconds_with_one_decimal(capsys):
@@ -177,6 +187,8 @@ def test_failure_report_latest_is_offline_and_omits_non_error_fields(
                 "attempts": 3,
                 "final_error": "TypeError: " + ("x" * 140) + "\nprivate dataset row",
                 "generated_code": "private dataset row",
+                "refusal_message": "The requested operation is unavailable.",
+                "clarifying_question": "Which date range should I use?",
             },
             {"id": "q002", "status": "correct"},
         ],
@@ -196,7 +208,9 @@ def test_failure_report_latest_is_offline_and_omits_non_error_fields(
     assert "q001 | invalid_output | got=null vs expected=4 | attempts=3" in failure_line
     assert "error_category=type_error" in failure_line
     assert "private dataset row" not in output
-    assert len(failure_line.split("| error=", 1)[1].split(" | error_category=", 1)[0]) == 120
+    assert "refusal_message=\"The requested operation is unavailable.\"" in failure_line
+    assert "clarifying_question=\"Which date range should I use?\"" in failure_line
+    assert len(failure_line.split("| error=", 1)[1].split(" | error_category=", 1)[0]) == 151
 
 
 @pytest.mark.parametrize(
@@ -290,10 +304,15 @@ def test_dry_run_resume_skips_previously_scored_questions(monkeypatch, tmp_path)
         summary_file=summary_file,
         sleep=lambda _delay: pytest.fail("dry-run must not wait for API calls"),
     )
-    first_results = json.loads(first_path.read_text(encoding="utf-8"))["results"]
+    first_payload = json.loads(first_path.read_text(encoding="utf-8"))
+    first_results = first_payload["results"]
     assert first_results[0]["status"] == "wrongly_refused"
     assert first_results[0]["variant"] == "clean"
     assert first_results[0]["cost"] == 0
+    assert first_payload["run_kind"] == "dry_run"
+    assert first_payload["clean_on"] is True
+    assert first_payload["provider_error_count"] == 0
+    assert first_results[0]["refusal_message"] == "Deterministic dry-run response."
     assert providers[0].calls == 1
     assert not (tmp_path / "spend.json").exists()
     assert not summary_file.exists()
@@ -311,6 +330,54 @@ def test_dry_run_resume_skips_previously_scored_questions(monkeypatch, tmp_path)
 
     assert [record["id"] for record in second_results] == ["q001", "q002"]
     assert providers[1].calls == 1
+
+
+def test_no_clean_flag_is_forwarded_and_recorded(monkeypatch, tmp_path):
+    _configure_dry_run(monkeypatch, tmp_path, [_question("q001")])
+    received_clean_values = []
+
+    class TestAgent:
+        def run(self, _path, _question, *, clean=True):
+            received_clean_values.append(clean)
+            return RefusalResponse(type="refusal", message="Not answering")
+
+    recorder = run_benchmark.CallRecorder(
+        run_benchmark.FakeProvider(),
+        "fake-small",
+        models_file=run_benchmark.DEFAULT_MODELS_FILE,
+        delay_s=0,
+        sleep=lambda _delay: None,
+        free_mode=True,
+    )
+    monkeypatch.setattr(
+        run_benchmark,
+        "_prepare_agent",
+        lambda *_args, **_kwargs: (TestAgent(), recorder),
+    )
+
+    args = run_benchmark.build_parser().parse_args(["--no-clean"])
+    assert args.no_clean is True
+    result_path = run_benchmark.run_benchmark(
+        dataset="superstore",
+        dry_run=True,
+        clean=False,
+        ids=["q001"],
+        results_directory=tmp_path / "results",
+        summary_file=tmp_path / "docs" / "results.md",
+    )
+
+    payload = json.loads(result_path.read_text(encoding="utf-8"))
+    assert received_clean_values == [False]
+    assert payload["clean_on"] is False
+
+    forwarded = {}
+    monkeypatch.setattr(
+        run_benchmark,
+        "run_benchmark",
+        lambda **kwargs: forwarded.update(kwargs),
+    )
+    assert run_benchmark.main(["--no-clean"]) == 0
+    assert forwarded["clean"] is False
 
 
 def test_budget_stop_records_pending_questions(monkeypatch, tmp_path):
@@ -418,7 +485,8 @@ def test_provider_errors_are_recorded_and_later_questions_continue(
     )
 
     class TestAgent:
-        def run(self, _path, _question):
+        def run(self, _path, _question, *, clean=True):
+            del clean
             completion = recorder.complete([], "fake-small")
             assert completion.text.startswith('{"type":"refusal"')
             return RefusalResponse(type="refusal", message="not answering")
@@ -439,7 +507,12 @@ def test_provider_errors_are_recorded_and_later_questions_continue(
 
     assert results[0]["status"] == "provider_error"
     assert results[0]["provider_error"] == error_label
+    assert 0 < len(results[0]["final_error"]) <= 200
+    if error_label == "GeminiTimeoutError":
+        assert results[0]["final_error"] == "timeout"
     assert results[1]["status"] == "wrongly_refused"
+    assert results[1]["refusal_message"] == "not answering"
+    assert results[1]["clarifying_question"] is None
     assert provider.calls == 2
     assert all(record["cost"] == 0 for record in results)
 
@@ -462,7 +535,8 @@ def test_authentication_error_aborts_after_saving_partial_results(monkeypatch, t
     )
 
     class TestAgent:
-        def run(self, _path, _question):
+        def run(self, _path, _question, *, clean=True):
+            del clean
             recorder.complete([], "fake-small")
 
     monkeypatch.setattr(
@@ -628,7 +702,8 @@ def test_full_real_run_appends_variant_and_retry_summary_without_network(
             self.attempts = 2
 
     class TestAgent:
-        def run(self, _path, _question):
+        def run(self, _path, _question, *, clean=True):
+            del clean
             return RefusalResponse(type="refusal", message="Not answering")
 
     monkeypatch.setattr(
@@ -636,11 +711,24 @@ def test_full_real_run_appends_variant_and_retry_summary_without_network(
         "_prepare_agent",
         lambda *_args, **_kwargs: (TestAgent(), TestRecorder()),
     )
-    run_benchmark.run_benchmark(
+    monkeypatch.setattr(run_benchmark, "load_api_key", lambda _provider: "test-key")
+    full_path = run_benchmark.run_benchmark(
         dataset="superstore",
         results_directory=tmp_path / "results",
         summary_file=summary_file,
     )
+    full_payload = json.loads(full_path.read_text(encoding="utf-8"))
+    assert full_payload["run_kind"] == "full"
+    assert full_payload["provider_error_count"] == 0
+
+    partial_path = run_benchmark.run_benchmark(
+        dataset="superstore",
+        ids=["q001"],
+        results_directory=tmp_path / "results",
+        summary_file=summary_file,
+    )
+    partial_payload = json.loads(partial_path.read_text(encoding="utf-8"))
+    assert partial_payload["run_kind"] == "partial"
 
     content = summary_file.read_text(encoding="utf-8")
     assert "Benchmark summary (variant: clean)" in content
@@ -655,15 +743,29 @@ def test_compare_reads_saved_results_without_model_or_provider_setup(
     results_dir = tmp_path / "results"
     results_dir.mkdir()
     (results_dir / "clean.json").write_text(json.dumps({
+        "created_at": "2026-12-18T12:00:00+05:30",
         "dataset": "superstore",
+        "variant": "clean",
+        "model": "fake-small",
+        "dry_run": False,
+        "clean_on": False,
+        "run_kind": "full",
+        "provider_error_count": 0,
+        "complete": True,
         "results": [
             {"id": "q001", "status": "correct", "attempts": 2},
             {"id": "q002", "status": "wrong_answer", "attempts": 1},
         ],
     }), encoding="utf-8")
     (results_dir / "messy.json").write_text(json.dumps({
+        "created_at": "2026-12-18T12:01:00+05:30",
         "dataset": "superstore",
         "variant": "superstore_format_noise",
+        "model": "fake-small",
+        "dry_run": False,
+        "run_kind": "full",
+        "provider_error_count": 0,
+        "complete": True,
         "results": [
             {
                 "id": "q001",
@@ -692,6 +794,237 @@ def test_compare_reads_saved_results_without_model_or_provider_setup(
     assert "superstore_format_noise" in output
     assert "50.00%" in output
     assert "1/2 (50.00%)" in output
+    assert "clean.json" in output
+
+
+def test_compare_uses_latest_full_real_run_and_excludes_legacy_files(
+    monkeypatch, tmp_path, capsys
+):
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    common = {
+        "dataset": "hr",
+        "variant": "clean",
+        "dry_run": False,
+        "complete": True,
+    }
+
+    def write_result(name, metadata, statuses):
+        records = [
+            {"id": f"h{index:03d}", "status": status, "attempts": 1}
+            for index, status in enumerate(statuses, 1)
+        ]
+        (results_dir / name).write_text(
+            json.dumps({**common, **metadata, "results": records}),
+            encoding="utf-8",
+        )
+
+    write_result("legacy.json", {}, ["correct"])
+    write_result(
+        "dry.json",
+        {
+            "created_at": "2026-12-19T12:00:00+05:30",
+            "run_kind": "dry_run",
+            "provider_error_count": 0,
+        },
+        ["correct"],
+    )
+    write_result(
+        "partial.json",
+        {
+            "created_at": "2026-12-19T12:01:00+05:30",
+            "run_kind": "partial",
+            "provider_error_count": 0,
+        },
+        ["correct"],
+    )
+    write_result(
+        "a_newer.json",
+        {
+            "created_at": "2026-12-19T12:03:00+05:30",
+            "run_kind": "full",
+            "provider_error_count": 1,
+        },
+        ["provider_error", "correct"],
+    )
+    write_result(
+        "z_older.json",
+        {
+            "created_at": "2026-12-19T12:02:00+05:30",
+            "run_kind": "full",
+            "provider_error_count": 0,
+        },
+        ["correct", "wrong_answer"],
+    )
+    monkeypatch.setattr(run_benchmark, "RESULTS_DIRECTORY", results_dir)
+
+    assert run_benchmark.main(["--compare"]) == 0
+
+    output = capsys.readouterr().out
+    assert "unknown run metadata" in output
+    assert "legacy.json" in output
+    assert "a_newer.json" in output
+    assert "z_older.json" not in output
+    assert "dry.json" not in output
+    assert "partial.json" not in output
+    assert "Provider errors" in output
+    assert "50.00%" in output
+    assert "100.00%" in output
+    data_row = next(line for line in output.splitlines() if line.startswith("hr "))
+    assert data_row.split("|")[5].strip() == "1"
+
+
+def test_retry_provider_errors_merges_only_failed_records(monkeypatch, tmp_path):
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    source_path = results_dir / "previous.json"
+
+    def record(question_id, status):
+        return {
+            "id": question_id,
+            "dataset": "superstore",
+            "variant": "clean",
+            "category": "aggregate",
+            "status": status,
+            "got": None,
+            "expected": 1,
+            "attempts": 1,
+            "latency": 0.1,
+            "cost": 0,
+        }
+
+    source_path.write_text(json.dumps({
+        "created_at": "2026-12-19T12:00:00+05:30",
+        "dataset": "superstore",
+        "variant": "clean",
+        "model": "fake-small",
+        "dry_run": False,
+        "run_kind": "full",
+        "provider_error_count": 1,
+        "complete": True,
+        "results": [
+            record("q001", "provider_error"),
+            record("q002", "correct"),
+        ],
+    }), encoding="utf-8")
+    calls = []
+
+    def fake_run_benchmark(**kwargs):
+        calls.append(kwargs)
+        retry_directory = kwargs["results_directory"]
+        retry_directory.mkdir(parents=True)
+        retry_path = retry_directory / "retry.json"
+        retry_path.write_text(json.dumps({
+            "results": [record("q001", "correct")],
+        }), encoding="utf-8")
+        return retry_path
+
+    monkeypatch.setattr(run_benchmark, "run_benchmark", fake_run_benchmark)
+
+    result_path = run_benchmark._retry_provider_errors(
+        "previous.json",
+        results_directory=results_dir,
+    )
+    payload = json.loads(result_path.read_text(encoding="utf-8"))
+
+    assert calls[0]["ids"] == ["q001"]
+    assert calls[0]["dataset"] == "superstore"
+    assert calls[0]["dry_run"] is False
+    assert calls[0]["clean"] is False
+    assert [item["status"] for item in payload["results"]] == ["correct", "correct"]
+    assert payload["retry_of"] == str(source_path)
+    assert payload["run_kind"] == "full"
+    assert payload["provider_error_count"] == 0
+    assert payload["clean_on"] is False
+
+
+def test_variant_columns_are_read_from_manifest_and_header_printed(
+    monkeypatch, tmp_path, capsys
+):
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps({
+        "variants": {
+            "format_noise": {
+                "transformations": [
+                    {"name": "categorical", "by_column": {"Category": {}}},
+                    {"name": "order_date_text_format"},
+                    {"name": "header_noise", "columns": ["Ship Mode "]},
+                ],
+            },
+        },
+    }), encoding="utf-8")
+    monkeypatch.setattr(run_benchmark, "MESSY_MANIFEST_FILE", manifest_path)
+
+    run_benchmark._print_variant_header("format_noise")
+
+    assert "columns touched: Category, Order Date, Ship Mode " in capsys.readouterr().out
+
+
+def test_clarifying_question_text_is_stored_without_dataset_rows(tmp_path):
+    question = _question("q001")
+    runtime = _synthetic_runtime(tmp_path, [question])
+    case = run_benchmark.QuestionCase(
+        dataset="superstore",
+        variant="clean",
+        question=question,
+        raw_file=tmp_path / "synthetic.csv",
+        tolerance=0.005,
+        runtime=runtime,
+    )
+
+    class ClarifyingAgent:
+        def run(self, _path, _question_text, *, clean=True):
+            del clean
+            return ClarifyingQuestionResponse(
+                type="clarifying_question",
+                question="Which reporting period should I use?",
+            )
+
+    recorder = run_benchmark.CallRecorder(
+        run_benchmark.FakeProvider(),
+        "fake-small",
+        models_file=run_benchmark.DEFAULT_MODELS_FILE,
+        delay_s=0,
+        sleep=lambda _delay: None,
+        free_mode=True,
+    )
+    result = run_benchmark._run_case(case, ClarifyingAgent(), recorder, 1)
+
+    assert result["clarifying_question"] == "Which reporting period should I use?"
+    assert result["refusal_message"] is None
+    assert "value" not in json.dumps(result)
+
+
+def test_failed_attempt_error_is_truncated_to_200_characters(tmp_path):
+    question = _question("q001")
+    runtime = _synthetic_runtime(tmp_path, [question])
+    case = run_benchmark.QuestionCase(
+        dataset="superstore",
+        variant="clean",
+        question=question,
+        raw_file=tmp_path / "synthetic.csv",
+        tolerance=0.005,
+        runtime=runtime,
+    )
+
+    class FailedAgent:
+        def run(self, _path, _question_text, *, clean=True):
+            del clean
+            raise run_benchmark.AnalystExecutionError(
+                f"Failed after retries. Last error: {'x' * 250}"
+            )
+
+    recorder = run_benchmark.CallRecorder(
+        run_benchmark.FakeProvider(),
+        "fake-small",
+        models_file=run_benchmark.DEFAULT_MODELS_FILE,
+        delay_s=0,
+        sleep=lambda _delay: None,
+        free_mode=True,
+    )
+    result = run_benchmark._run_case(case, FailedAgent(), recorder, 1)
+
+    assert result["final_error"] == "x" * 200
 
 
 def test_model_preflight_rejects_unknown_model_without_key_lookup(monkeypatch):

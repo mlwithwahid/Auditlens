@@ -7,7 +7,7 @@ import yaml
 from dotenv import load_dotenv
 from google import genai
 from google.genai import errors, types
-from httpx2 import TimeoutException
+from httpx2 import ConnectError, TimeoutException
 
 from .types import Completion
 
@@ -146,6 +146,9 @@ class GeminiProvider:
                             "after 2 retries."
                         ) from exc
                 else:
+                    raise
+            except ConnectError:
+                if retry == MAX_RETRIES:
                     raise
             except (TimeoutError, TimeoutException) as exc:
                 if retry == MAX_RETRIES:

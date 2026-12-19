@@ -4,6 +4,8 @@ from typing import Any
 import pandas as pd
 from pydantic import BaseModel, ConfigDict
 
+from core.cleaning import CleaningLog, cleaning_summary
+
 from .pii import detect_pii_columns, mask_value
 
 INJECTION_PHRASES = ("ignore previous instructions", "system prompt")
@@ -36,6 +38,7 @@ class DatasetProfile(BaseModel):
     date_text_columns: list[str]
     number_text_columns: list[str]
     pii_columns: list[str]
+    cleaning_summary: list[str]
 
 
 def _json_value(value: Any) -> Any:
@@ -94,17 +97,28 @@ def _is_suspicious(series: pd.Series) -> bool:
     return any(phrase in combined for phrase in INJECTION_PHRASES)
 
 
-def profile(df: pd.DataFrame) -> DatasetProfile:
+def profile(
+    df: pd.DataFrame,
+    *,
+    cleaning_logs: list[CleaningLog] | None = None,
+    cleaning_enabled: bool = True,
+) -> DatasetProfile:
     """Build a JSON-serializable profile with masked samples and prompt-injection flags."""
     columns: list[ColumnProfile] = []
     date_text_columns: list[str] = []
     number_text_columns: list[str] = []
+    logs = cleaning_logs or []
+    date_flags = {
+        entry.column for entry in logs if entry.operation == "parse_date" and entry.flagged
+    }
 
     for name in df.columns:
         series = df[name]
         non_null = series.dropna()
         numeric = pd.api.types.is_numeric_dtype(series.dtype)
-        date_like = pd.api.types.is_datetime64_any_dtype(series.dtype) or _looks_like_date(series)
+        date_like = pd.api.types.is_datetime64_any_dtype(series.dtype) or (
+            str(name) not in date_flags and _looks_like_date(series)
+        )
 
         if date_like:
             if _looks_like_date(series):
@@ -149,4 +163,9 @@ def profile(df: pd.DataFrame) -> DatasetProfile:
         date_text_columns=date_text_columns,
         number_text_columns=number_text_columns,
         pii_columns=detect_pii_columns(df),
+        cleaning_summary=(
+            cleaning_summary(logs)
+            if cleaning_enabled
+            else ["Cleaning disabled; raw values retained."]
+        ),
     )
