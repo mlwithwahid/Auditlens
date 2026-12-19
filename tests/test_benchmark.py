@@ -107,6 +107,112 @@ def test_cli_accepts_all_requested_options():
     assert args.compare
 
 
+def test_summary_uses_all_questions_for_status_rates_and_normalizes_latency(capsys):
+    statuses = [
+        "correct",
+        "wrong_number",
+        "wrong_answer",
+        "wrongly_refused",
+        "invalid_output",
+        "invalid_output",
+        "sandbox_error",
+        "provider_error",
+        "budget_stopped",
+        "correct",
+    ]
+    records = [
+        {
+            "id": f"q{index:03d}",
+            "category": "aggregate",
+            "status": status,
+            "attempts": 0 if status == "budget_stopped" else 1,
+            "latency": 8000 if index == 0 else 8,
+            "latency_unit": "seconds" if index else None,
+            "cost": 0,
+        }
+        for index, status in enumerate(statuses, 1)
+    ]
+
+    summary = run_benchmark._summarize(records)
+    run_benchmark._print_summary(summary, "clean")
+
+    output = capsys.readouterr().out
+    assert summary["invalid_output_rate"] == 0.2
+    assert summary["provider_error_rate"] == 0.1
+    assert summary["average_latency"] == 8
+    assert "Invalid-output: 2/10 (20.0%); ids: q005, q006" in output
+    assert "Provider-error: 1/10 (10.0%); ids: q008" in output
+    assert "Average latency: 8.0s" in output
+    assert "Budget-stopped: 1/10 (10.0%); ids: q009" in output
+
+
+def test_legacy_millisecond_latency_prints_seconds_with_one_decimal(capsys):
+    summary = run_benchmark._summarize([{
+        "id": "q001",
+        "category": "aggregate",
+        "status": "correct",
+        "attempts": 1,
+        "latency": 8333.053,
+        "cost": 0,
+    }])
+
+    run_benchmark._print_summary(summary, "clean")
+
+    assert "Average latency: 8.3s" in capsys.readouterr().out
+
+
+def test_failure_report_latest_is_offline_and_omits_non_error_fields(
+    monkeypatch, tmp_path, capsys
+):
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    result_file = results_dir / "run.json"
+    result_file.write_text(json.dumps({
+        "results": [
+            {
+                "id": "q001",
+                "status": "invalid_output",
+                "got": None,
+                "expected": 4,
+                "attempts": 3,
+                "final_error": "TypeError: " + ("x" * 140) + "\nprivate dataset row",
+                "generated_code": "private dataset row",
+            },
+            {"id": "q002", "status": "correct"},
+        ],
+    }), encoding="utf-8")
+    monkeypatch.setattr(run_benchmark, "RESULTS_DIRECTORY", results_dir)
+    for name in ("_load_models", "load_api_key", "_prepare_agent"):
+        monkeypatch.setattr(
+            run_benchmark,
+            name,
+            lambda *_args, **_kwargs: pytest.fail("failure report must not use APIs or Docker"),
+        )
+
+    assert run_benchmark.main(["--failures", "latest"]) == 0
+
+    output = capsys.readouterr().out
+    failure_line = output.strip()
+    assert "q001 | invalid_output | got=null vs expected=4 | attempts=3" in failure_line
+    assert "error_category=type_error" in failure_line
+    assert "private dataset row" not in output
+    assert len(failure_line.split("| error=", 1)[1].split(" | error_category=", 1)[0]) == 120
+
+
+@pytest.mark.parametrize(
+    ("error", "category"),
+    [
+        ("SyntaxError: invalid syntax", "parse_error"),
+        ("KeyError: missing key", "key_error"),
+        ("Sandbox execution timed out.", "timeout"),
+        ("Sandbox stdout was not valid JSON.", "invalid_json"),
+        ("Provider returned an error", "other"),
+    ],
+)
+def test_failure_error_categories(error, category):
+    assert run_benchmark._error_category(error) == category
+
+
 def test_variant_selects_manifest_file_and_rejects_mismatched_dataset(
     monkeypatch, tmp_path
 ):
@@ -539,6 +645,7 @@ def test_full_real_run_appends_variant_and_retry_summary_without_network(
     content = summary_file.read_text(encoding="utf-8")
     assert "Benchmark summary (variant: clean)" in content
     assert "variant: clean; label: unlabeled" in content
+    assert "Wrongly-refused 1/1 (100.0%); ids: q001" in content
     assert "Attempts > 1: 1/1 (100.00%)" in content
 
 

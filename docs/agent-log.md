@@ -67,3 +67,8 @@
 - Changed: variant-aware benchmark inputs, source filename/profile handling, saved-results comparison, and mocked tests
 - Tests: pytest -q 114 passed; ruff check . passed
 - Left open: none
+
+## 19-12-2026 - benchmark reporting
+- Changed: corrected latency and status summaries; added offline failure reports and mocked tests
+- Tests: pytest -q 122 passed; ruff check . passed
+- Left open: none

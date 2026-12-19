@@ -67,6 +67,26 @@ SCORED_RESUME_STATUSES = {
     "invalid_output",
     "sandbox_error",
 }
+SUMMARY_STATUSES = (
+    "correct",
+    "wrong_number",
+    "wrong_answer",
+    "wrongly_refused",
+    "invalid_output",
+    "sandbox_error",
+    "provider_error",
+    "budget_stopped",
+)
+SUMMARY_STATUS_LABELS = {
+    "correct": "Correct",
+    "wrong_number": "Wrong-number",
+    "wrong_answer": "Wrong-answer",
+    "wrongly_refused": "Wrongly-refused",
+    "invalid_output": "Invalid-output",
+    "sandbox_error": "Sandbox-error",
+    "provider_error": "Provider-error",
+    "budget_stopped": "Budget-stopped",
+}
 
 
 class BenchmarkPreflightError(RuntimeError):
@@ -504,6 +524,7 @@ def _make_record(
     assumptions: Sequence[str],
     extra_figures: bool = False,
     provider_error: str | None = None,
+    final_error: str | None = None,
 ) -> dict[str, object]:
     return {
         "id": case.question_id,
@@ -515,13 +536,23 @@ def _make_record(
         "expected": expected,
         "attempts": attempts,
         "latency": round(latency_s, 3),
+        "latency_unit": "seconds",
         "tokens": {"input": input_tokens, "output": output_tokens},
         "cost": round(cost, 10),
         "generated_code": generated_code,
         "assumptions": list(assumptions),
         "extra_figures": extra_figures,
         "provider_error": provider_error,
+        "final_error": final_error,
     }
+
+
+def _last_attempt_error(error: AnalystExecutionError) -> str:
+    message = str(error)
+    marker = "Last error: "
+    if marker in message:
+        message = message.rsplit(marker, 1)[-1]
+    return message.splitlines()[0][:120]
 
 
 def _run_case(
@@ -537,33 +568,45 @@ def _run_case(
     response: AnalystResult | RefusalResponse | ClarifyingQuestionResponse | None = None
     forced_status: ScoreStatus | None = None
     provider_error: str | None = None
+    final_error: str | None = None
     try:
         response = agent.run(case.raw_file, str(case.question["question"]))
     except SpendLimitError:
         forced_status = "budget_stopped"
+        final_error = "Spend limit reached."
     except ProviderAuthenticationError:
         forced_status = "provider_error"
         provider_error = "authentication"
+        final_error = "Provider authentication failed."
     except ProviderCallError as error:
         forced_status = "provider_error"
         provider_error = error.error_label
+        final_error = error.error_label
     except AnalystExecutionError as error:
         forced_status = "sandbox_error" if _is_sandbox_failure(error) else "invalid_output"
+        final_error = _last_attempt_error(error)
     except FileNotFoundError as error:
         if error.filename == "docker":
             forced_status = "sandbox_error"
+            final_error = "Docker executable was not found."
         else:
             raise
-    except (subprocess.SubprocessError, TimeoutError):
+    except TimeoutError:
         forced_status = "sandbox_error"
+        final_error = "Sandbox execution timed out."
+    except subprocess.SubprocessError:
+        forced_status = "sandbox_error"
+        final_error = "Sandbox process failed."
     except OSError as error:
         if _is_sandbox_failure(error):
             forced_status = "sandbox_error"
+            final_error = "Sandbox execution failed."
         else:
             raise
     except RuntimeError as error:
         if _is_sandbox_failure(error):
             forced_status = "sandbox_error"
+            final_error = "Sandbox execution failed."
         else:
             raise
     latency_s = time.perf_counter() - started
@@ -605,6 +648,7 @@ def _run_case(
         assumptions=assumptions,
         extra_figures=outcome.extra_figures,
         provider_error=provider_error,
+        final_error=final_error,
     )
 
 
@@ -660,6 +704,14 @@ def _read_spend(path: Path) -> float:
     return float(payload.get("total_usd", 0.0))
 
 
+def _latency_seconds(record: Mapping[str, object]) -> float:
+    latency = float(record["latency"])
+    unit = record.get("latency_unit")
+    if unit == "milliseconds" or (unit is None and latency > 1000):
+        return latency / 1000
+    return latency
+
+
 def _summarize(records: Sequence[Mapping[str, object]]) -> dict[str, object]:
     evaluated = [
         record
@@ -677,12 +729,21 @@ def _summarize(records: Sequence[Mapping[str, object]]) -> dict[str, object]:
         category_counts[category][0] += 1
         category_counts[category][1] += record["status"] == "correct"
 
-    def rate(status: str) -> float | None:
-        if not total:
-            return None
-        return sum(record["status"] == status for record in evaluated) / total
-
-    latency_values = [float(record["latency"]) for record in attempted]
+    status_counts = {
+        status: sum(record["status"] == status for record in records)
+        for status in SUMMARY_STATUSES
+    }
+    status_ids = {
+        status: [
+            str(record["id"]) for record in records if record["status"] == status
+        ]
+        for status in SUMMARY_STATUSES
+    }
+    status_rates = {
+        status: count / len(records) if records else None
+        for status, count in status_counts.items()
+    }
+    latency_values = [_latency_seconds(record) for record in attempted]
     summary: dict[str, object] = {
         "accuracy": correct / total if total else None,
         "accuracy_by_category": {
@@ -690,13 +751,14 @@ def _summarize(records: Sequence[Mapping[str, object]]) -> dict[str, object]:
                        "accuracy": values[1] / values[0]}
             for category, values in sorted(category_counts.items())
         },
-        "wrongly_refused_rate": rate("wrongly_refused"),
-        "invalid_output_rate": rate("invalid_output"),
-        "sandbox_error_rate": rate("sandbox_error"),
-        "provider_error_rate": (
-            sum(record["status"] == "provider_error" for record in records) / len(records)
-            if records else None
-        ),
+        "wrongly_refused_rate": status_rates["wrongly_refused"],
+        "invalid_output_rate": status_rates["invalid_output"],
+        "sandbox_error_rate": status_rates["sandbox_error"],
+        "provider_error_rate": status_rates["provider_error"],
+        "status_counts": status_counts,
+        "status_rates": status_rates,
+        "status_ids": status_ids,
+        "total_questions": len(records),
         "total_cost": round(sum(float(record["cost"]) for record in records), 10),
         "average_latency": (
             sum(latency_values) / len(attempted) if attempted else None
@@ -721,6 +783,16 @@ def _format_rate(value: object) -> str:
     return f"{float(value) * 100:.2f}%"
 
 
+def _format_status_rate(summary: Mapping[str, object], status: str) -> str:
+    counts = summary["status_counts"]
+    rates = summary["status_rates"]
+    if not isinstance(counts, dict) or not isinstance(rates, dict):
+        raise ValueError("Summary is missing status counts or rates.")
+    rate_value = rates[status]
+    rate_text = "n/a" if rate_value is None else f"{float(rate_value) * 100:.1f}%"
+    return f"{counts[status]}/{summary['total_questions']} ({rate_text})"
+
+
 def _print_summary(summary: Mapping[str, object], variant: str) -> None:
     print(f"Benchmark summary (variant: {variant})")
     print(f"Accuracy overall: {_format_rate(summary['accuracy'])}")
@@ -729,10 +801,16 @@ def _print_summary(summary: Mapping[str, object], variant: str) -> None:
     if isinstance(category_summary, dict):
         for category, values in category_summary.items():
             print(f"  {category}: {_format_rate(values['accuracy'])}")
-    print(f"Wrongly refused rate: {_format_rate(summary['wrongly_refused_rate'])}")
-    print(f"Invalid-output rate: {_format_rate(summary['invalid_output_rate'])}")
-    print(f"Sandbox-error rate: {_format_rate(summary['sandbox_error_rate'])}")
-    print(f"Provider-error rate: {_format_rate(summary['provider_error_rate'])}")
+    status_ids = summary["status_ids"]
+    if not isinstance(status_ids, dict):
+        raise ValueError("Summary is missing status ids.")
+    for status in SUMMARY_STATUSES:
+        ids = status_ids[status]
+        id_text = ", ".join(ids) if ids else "none"
+        print(
+            f"{SUMMARY_STATUS_LABELS[status]}: "
+            f"{_format_status_rate(summary, status)}; ids: {id_text}"
+        )
     print(
         "Attempts > 1: "
         f"{summary['attempts_over_one']}/{summary['attempted_questions']} "
@@ -742,7 +820,7 @@ def _print_summary(summary: Mapping[str, object], variant: str) -> None:
     average_latency = summary["average_latency"]
     print(
         "Average latency: "
-        + ("n/a" if average_latency is None else f"{float(average_latency):.3f}s")
+        + ("n/a" if average_latency is None else f"{float(average_latency):.1f}s")
     )
     failed_ids = summary["failed_question_ids"]
     print(f"Failed question ids: {', '.join(failed_ids) if failed_ids else 'none'}")
@@ -767,23 +845,109 @@ def _summary_markdown(
     failed_ids = summary["failed_question_ids"]
     failed_text = ", ".join(failed_ids) if failed_ids else "none"
     average_latency = summary["average_latency"]
-    average_text = "n/a" if average_latency is None else f"{float(average_latency):.3f}s"
+    average_text = "n/a" if average_latency is None else f"{float(average_latency):.1f}s"
+    status_ids = summary["status_ids"]
+    if not isinstance(status_ids, dict):
+        raise ValueError("Summary is missing status ids.")
+    status_text = "; ".join(
+        f"{SUMMARY_STATUS_LABELS[status]} {_format_status_rate(summary, status)}; "
+        f"ids: {', '.join(status_ids[status]) if status_ids[status] else 'none'}"
+        for status in SUMMARY_STATUSES
+    )
     return (
         f"## {date_text} - Benchmark summary (variant: {variant})\n"
         f"- Model: {model}; variant: {variant}; label: {label}\n"
         f"- Accuracy: {_format_rate(summary['accuracy'])} "
         f"({summary['correct_questions']}/{summary['scored_questions']}); "
         f"by category: {category_text}\n"
-        f"- Wrongly refused: {_format_rate(summary['wrongly_refused_rate'])}; "
-        f"invalid output: {_format_rate(summary['invalid_output_rate'])}; "
-        f"sandbox error: {_format_rate(summary['sandbox_error_rate'])}; "
-        f"provider error: {_format_rate(summary['provider_error_rate'])}\n"
+        f"- Statuses (count/all questions, ids): {status_text}\n"
         f"- Total cost: ${float(summary['total_cost']):.8f}; "
         f"average latency: {average_text}; failed ids: {failed_text}\n"
         f"- Attempts > 1: {summary['attempts_over_one']}/"
         f"{summary['attempted_questions']} "
         f"({_format_rate(summary['attempts_over_one_rate'])})\n"
     )
+
+
+def _error_category(error: str) -> str:
+    lowered = error.lower()
+    if "invalid json" in lowered or "not valid json" in lowered:
+        return "invalid_json"
+    if "timeout" in lowered or "timed out" in lowered:
+        return "timeout"
+    if "keyerror" in lowered or "key error" in lowered:
+        return "key_error"
+    if "typeerror" in lowered or "type error" in lowered:
+        return "type_error"
+    if "parse" in lowered or "syntaxerror" in lowered or "syntax error" in lowered:
+        return "parse_error"
+    return "other"
+
+
+def _failure_value(value: object) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, (str, int, float, bool)):
+        text = json.dumps(value, ensure_ascii=False)
+    else:
+        text = f"<{type(value).__name__}>"
+    return text.replace("\r", " ").replace("\n", " ")[:80]
+
+
+def _failure_results_path(
+    results_file: str,
+    results_directory: Path | None = None,
+) -> Path:
+    if results_directory is None:
+        results_directory = RESULTS_DIRECTORY
+    if results_file.casefold() == "latest":
+        paths = list(results_directory.glob("*.json"))
+        if not paths:
+            raise FileNotFoundError(f"No saved benchmark results found in {results_directory}.")
+        return max(paths, key=lambda path: path.stat().st_mtime)
+    path = Path(results_file)
+    if not path.is_file():
+        raise FileNotFoundError(f"Benchmark results file not found: {path}")
+    return path
+
+
+def _print_failures(
+    results_file: str,
+    results_directory: Path | None = None,
+) -> None:
+    path = _failure_results_path(results_file, results_directory)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid JSON in benchmark result {path}.") from error
+    if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+        raise ValueError(f"Benchmark result has no results list: {path}")
+
+    failures: list[dict[str, object]] = []
+    for record in payload["results"]:
+        if (
+            not isinstance(record, dict)
+            or not isinstance(record.get("id"), str)
+            or not isinstance(record.get("status"), str)
+        ):
+            raise ValueError(f"Invalid question record in benchmark result {path}.")
+        if record["status"] != "correct":
+            failures.append(record)
+    if not failures:
+        print("No failed questions.")
+        return
+    for record in failures:
+        question_id = record.get("id", "unknown")
+        status = record.get("status", "unknown")
+        attempts = record.get("attempts", 0)
+        error = record.get("final_error") or record.get("provider_error") or "not recorded"
+        error_line = str(error).splitlines()[0][:120]
+        print(
+            f"{question_id} | {status} | got={_failure_value(record.get('got'))} "
+            f"vs expected={_failure_value(record.get('expected'))} | "
+            f"attempts={attempts} | error={error_line} | "
+            f"error_category={_error_category(error_line)}"
+        )
 
 
 def _should_record_summary(
@@ -1110,7 +1274,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="all",
     )
     parser.add_argument("--variant")
-    parser.add_argument("--compare", action="store_true")
+    report_options = parser.add_mutually_exclusive_group()
+    report_options.add_argument("--compare", action="store_true")
+    report_options.add_argument("--failures", metavar="RESULTS_FILE_OR_LATEST")
     parser.add_argument("--limit", type=_parse_limit)
     parser.add_argument("--ids", type=_parse_ids)
     parser.add_argument("--dry-run", action="store_true")
@@ -1123,6 +1289,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.failures:
+        try:
+            _print_failures(args.failures)
+        except (ValueError, FileNotFoundError, OSError) as error:
+            print(f"Failure report failed: {error}", file=sys.stderr)
+            return 1
+        return 0
     if args.compare:
         try:
             _compare_results()
