@@ -21,15 +21,20 @@ DEFAULT_RULES_FILE = Path(__file__).with_name("rules.yaml")
 class Rules(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
-    counts: Literal["exact"]
     money_and_ratios_relative_tolerance: float = Field(ge=0)
     percent_absolute_tolerance: float = Field(ge=0)
-    text_compare: Literal["trim whitespace, case-insensitive"]
     statuses: dict[VerificationStatus, str]
 
     @model_validator(mode="before")
     @classmethod
-    def reject_single_figure_rule(cls, value: object) -> object:
+    def reject_obsolete_rules(cls, value: object) -> object:
+        if isinstance(value, dict):
+            obsolete = [key for key in ("counts", "text_compare") if key in value]
+            if obsolete:
+                raise ValueError(
+                    "Delete these obsolete lines from core/verify/rules.yaml: "
+                    f"{', '.join(obsolete)}."
+                )
         if isinstance(value, dict) and "single_figure_questions_only" in value:
             raise ValueError(
                 "Remove the single_figure_questions_only line from "

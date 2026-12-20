@@ -16,9 +16,9 @@ SQL RULES
 
 OUTPUT FORMAT
 Reply with exactly ONE JSON object and nothing else. No markdown, no code fences, no extra text. It must be one of these three:
-  {"type": "sql", "sql": "<one SELECT statement>"}
-  {"type": "unverifiable", "reason": "<one sentence>"}
-  {"type": "refusal", "message": "<one sentence naming what is missing or wrong>"}
+  {"kind": "sql", "sql": "<one SELECT statement>"}
+  {"kind": "unverifiable", "reason": "<one sentence>"}
+  {"kind": "refusal", "reason": "<one sentence naming what is missing or wrong>"}
 
 REPLY UNVERIFIABLE WHEN
 - The question could reasonably be computed in two ways that give different numbers.

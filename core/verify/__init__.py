@@ -1,4 +1,4 @@
-from .cleaning_flags import cleaning_flags_for_columns_used
+from .cleaning_flags import cleaning_flags_for_columns_used, pre_execution_gate
 from .comparator import compare_values
 from .ledger import build_ledger_entries
 from .models import (
@@ -33,5 +33,6 @@ __all__ = [
     "cleaning_flags_for_columns_used",
     "compare_values",
     "load_rules",
+    "pre_execution_gate",
     "validate_sql",
 ]

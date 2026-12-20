@@ -1,9 +1,9 @@
 # AuditLens comparison rules. The comparator picks a rule from the figure itself
 # (whole number, decimal, percent, text), never from benchmark metadata.
 
-# Counts and any pair of whole numbers must match exactly (rows, orders, years).
-# Why: a count that is off by 1 is a real error, so no tolerance at all.
-counts: exact
+# Rule applied by the comparator (not a setting): any pair of whole numbers (rows, orders, years)
+# is compared exactly. A count that is off by 1 is a real error. Non-whole non-percent numbers use
+# the relative tolerance below.
 
 # Money and ratios: allowed relative difference, measured against the verifier value.
 # Why: 0.5 percent covers rounding (the analyst may round to 2 decimals) but not a real mistake.
@@ -13,11 +13,10 @@ money_and_ratios_relative_tolerance: 0.005
 # Why: 0.05 points covers rounding of a value like 20.3559 to 20.36, and nothing more.
 percent_absolute_tolerance: 0.05
 
-# Text answers: compare after trimming whitespace, ignoring letter case.
+# Text answers are compared after trimming whitespace, ignoring letter case (a rule in the comparator).
 # Why: "Manager" and "manager" almost always mean the same category. The risk is a column
 # with two real categories that differ only by case, which is rare, and the cleaner already
 # reports case merges in its log.
-text_compare: trim_case_insensitive
 
 statuses:
   VERIFIED: both routes produced a value and they agree within these rules

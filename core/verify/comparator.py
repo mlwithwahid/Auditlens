@@ -44,6 +44,9 @@ def compare_values(
     rules: Rules,
 ) -> ComparisonResult:
     """Compare values using only their types, the analyst figure unit, and validated rules."""
+    # Whole-number pairs are exact unless the unit is percent; percent uses absolute tolerance.
+    # Other numbers use relative tolerance against the verifier value (exact if it is zero);
+    # text is trimmed and compared case-insensitively.
     analyst = _supported_value(analyst_value)
     verifier = _supported_value(verifier_value)
 

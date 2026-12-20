@@ -107,3 +107,13 @@
 - Changed: core/verify models, comparator, SQL validator, ledger, cleaning-flag mapping, and tests/test_verify.py
 - Tests: pytest -q 198 passed; ruff check . passed
 - Left open: remove single_figure_questions_only from user-owned rules.yaml before loading; verifier prompt and execution integration remain future work
+
+## 20-12-2026 - verifier contract audit
+- Changed: appended this read-only audit entry; no verifier, prompt, rules, or eval files changed
+- Tests: real rules loader and reply/SQL validator probes run; no full test suite
+- Left open: apply the proposed rules/prompt edits and decide which SQL contract checks need code enforcement
+
+## 20-12-2026 - verifier validation gates
+- Changed: core/verify rules model, SQL table checks, cleaning gate, comparator comment, exports, and verifier tests
+- Tests: pytest -q 207 passed; ruff check . passed
+- Left open: SQL table checks are lexical; call pre_execution_gate before executing verifier SQL

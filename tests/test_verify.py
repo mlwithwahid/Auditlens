@@ -16,6 +16,7 @@ from core.verify import (
     cleaning_flags_for_columns_used,
     compare_values,
     load_rules,
+    pre_execution_gate,
     validate_sql,
 )
 
@@ -23,10 +24,8 @@ from core.verify import (
 @pytest.fixture
 def rules():
     return Rules(
-        counts="exact",
         money_and_ratios_relative_tolerance=0.005,
         percent_absolute_tolerance=0.05,
-        text_compare="trim whitespace, case-insensitive",
         statuses={
             "VERIFIED": "agree",
             "MISMATCH": "differ",
@@ -47,10 +46,8 @@ def test_rules_load_and_validate_yaml_fixture(tmp_path, rules):
 
 def test_rules_reject_removed_single_figure_key():
     payload = {
-        "counts": "exact",
         "money_and_ratios_relative_tolerance": 0.005,
         "percent_absolute_tolerance": 0.05,
-        "text_compare": "trim whitespace, case-insensitive",
         "single_figure_questions_only": True,
         "statuses": {
             "VERIFIED": "agree",
@@ -61,6 +58,33 @@ def test_rules_reject_removed_single_figure_key():
 
     with pytest.raises(ValidationError, match="Remove the single_figure_questions_only line"):
         Rules.model_validate(payload)
+
+
+@pytest.mark.parametrize("obsolete_key", ["counts", "text_compare"])
+def test_rules_reject_obsolete_fields_with_clear_instructions(obsolete_key, tmp_path):
+    payload = {
+        "money_and_ratios_relative_tolerance": 0.005,
+        "percent_absolute_tolerance": 0.05,
+        "statuses": {
+            "VERIFIED": "agree",
+            "MISMATCH": "differ",
+            "UNVERIFIABLE": "cannot compare",
+        },
+        obsolete_key: "obsolete",
+    }
+    rules_file = tmp_path / "rules.yaml"
+    rules_file.write_text(yaml.safe_dump(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=f"Delete these obsolete lines.*{obsolete_key}"):
+        load_rules(rules_file)
+
+
+def test_current_rules_yaml_loads():
+    rules = load_rules()
+
+    assert rules.money_and_ratios_relative_tolerance == 0.005
+    assert rules.percent_absolute_tolerance == 0.05
+    assert set(rules.statuses) == {"VERIFIED", "MISMATCH", "UNVERIFIABLE"}
 
 
 def test_rules_loader_fails_clearly_when_file_is_missing(tmp_path):
@@ -136,6 +160,27 @@ def test_validator_accepts_select_cte_and_semicolon_inside_string():
         "SELECT total FROM totals"
     )
     assert VERIFIER_TABLE_NAME == "data"
+
+
+def test_validator_rejects_non_data_table_and_accepts_cte_and_quoted_data():
+    with pytest.raises(SQLValidationError, match="Only table 'data'"):
+        validate_sql("SELECT * FROM other_table")
+
+    assert validate_sql("WITH x AS (SELECT * FROM data) SELECT * FROM x")
+    assert validate_sql('SELECT * FROM "data"')
+
+
+def test_validator_rejects_join_to_non_data_table_inside_cte():
+    with pytest.raises(SQLValidationError, match="Only table 'data'"):
+        validate_sql(
+            "WITH x AS (SELECT * FROM data JOIN other_table ON data.id = other_table.id) "
+            "SELECT * FROM x"
+        )
+
+
+def test_validator_rejects_comma_join_to_non_data_table():
+    with pytest.raises(SQLValidationError, match="Only table 'data'"):
+        validate_sql("SELECT * FROM data, other_table")
 
 
 @pytest.mark.parametrize(
@@ -232,6 +277,45 @@ def test_cleaning_flags_match_quoted_identifiers_case_insensitively():
     assert len(result) == 1
     assert result[0].column == "Order Date"
     assert result[0].operation == "parse_date"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        'SELECT "order date" FROM data',
+        "SELECT ORDER DATE FROM data",
+    ],
+)
+def test_pre_execution_gate_blocks_flagged_order_date_case_insensitively(sql):
+    flagged = CleaningLog(
+        operation="parse_date",
+        column="Order Date",
+        cells_changed=0,
+        failed_to_parse_count=2,
+        failed_to_parse_share=0.1,
+        flagged=True,
+    )
+
+    result = pre_execution_gate(sql, [flagged])
+
+    assert result is not None
+    assert result.status == "UNVERIFIABLE"
+    assert "Order Date" in result.reason
+    assert result.verifier_sql == sql
+    assert result.cleaning_flags_for_columns_used[0].column == "Order Date"
+
+
+def test_pre_execution_gate_ignores_flagged_name_inside_string_literal():
+    flagged = CleaningLog(
+        operation="parse_date",
+        column="Order Date",
+        cells_changed=0,
+        failed_to_parse_count=2,
+        failed_to_parse_share=0.1,
+        flagged=True,
+    )
+
+    assert pre_execution_gate("SELECT 'Order Date' FROM data", [flagged]) is None
 
 
 def test_ledger_builds_one_entry_per_figure_with_stable_hashes():
