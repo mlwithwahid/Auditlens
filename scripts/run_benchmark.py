@@ -59,7 +59,7 @@ COST_ESTIMATE_LIMITS = {
     "output_tokens_per_call": 4_000,
     "attempts_per_question": 3,
 }
-CLEANING_VERSION = 2
+CLEANING_VERSION = 3
 SCORED_RESUME_STATUSES = {
     "correct",
     "wrong_answer",

@@ -1,0 +1,9 @@
+counts: exact
+money_and_ratios_relative_tolerance: 0.005
+percent_absolute_tolerance: 0.05
+text_compare: trim whitespace, case-insensitive
+single_figure_questions_only: true
+statuses:
+  VERIFIED: both routes produced a value and they agree within the rules
+  MISMATCH: both produced a value and they differ beyond the rules
+  UNVERIFIABLE: the verifier refused, its SQL failed, or the types do not match

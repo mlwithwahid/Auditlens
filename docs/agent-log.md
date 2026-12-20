@@ -92,3 +92,13 @@
 - Changed: core/cleaning/cleaner.py, scripts/run_benchmark.py, tests/test_cleaning.py, tests/test_benchmark.py, tests/test_sandbox.py, docs/agent-log.md
 - Tests: pytest -q 143 passed (Docker); ruff check . passed
 - Left open: none
+
+## 20-12-2026 - frequency-preserving text normalization
+- Changed: core/cleaning/cleaner.py, scripts/run_benchmark.py, tests/test_cleaning.py, tests/test_analyst.py, tests/test_benchmark.py, docs/agent-log.md
+- Tests: pytest -q 145 passed; ruff check . passed
+- Left open: none
+
+## 20-12-2026 - verifier design
+- Changed: docs/agent-log.md; approved multi-figure verifier design only
+- Tests: not run; design-only stage
+- Left open: implementation is a separate stage; verifier prompt, rules, and benchmark questions remain user-owned

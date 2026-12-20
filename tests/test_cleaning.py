@@ -3,7 +3,7 @@ import hashlib
 import pandas as pd
 import pytest
 
-from core.cleaning import clean_table
+from core.cleaning import clean_table, cleaning_summary
 from core.ingest import load_table, profile
 
 
@@ -33,15 +33,58 @@ def test_case_normalization_requires_small_canonical_forms_and_logs_mapping(tmp_
 
     result = clean_table(dataframe, "synthetic", tmp_path)
 
-    assert result.dataframe["region"].tolist() == ["north", "north", "south", "south"]
+    assert result.dataframe["region"].tolist() == ["NORTH", "NORTH", "SOUTH", "SOUTH"]
     assert result.dataframe["unique"].tolist() == ["Alpha", "Bravo", "Charlie", "Delta"]
     case_log = next(entry for entry in result.logs if entry.operation == "normalize_case")
     assert case_log.mapping == {
-        "NORTH": "north",
-        "north": "north",
-        "South": "south",
-        "SOUTH": "south",
+        "NORTH": "NORTH",
+        "north": "NORTH",
+        "South": "SOUTH",
+        "SOUTH": "SOUTH",
     }
+    assert case_log.mapping_counts == {
+        "NORTH": 1,
+        "north": 1,
+        "South": 1,
+        "SOUTH": 1,
+    }
+
+
+def test_case_normalization_preserves_most_frequent_spelling_and_source(tmp_path):
+    source = tmp_path / "job_roles.csv"
+    pd.DataFrame({
+        "JobRole": ["Manager"] * 3 + ["manager"] * 2 + [" MANAGER "],
+    }).to_csv(source, index=False)
+    source_hash = hashlib.sha256(source.read_bytes()).digest()
+    original = load_table(source)
+    original_copy = original.copy(deep=True)
+
+    result = clean_table(original, "job-roles", tmp_path / "work")
+    case_log = next(entry for entry in result.logs if entry.operation == "normalize_case")
+    summary = cleaning_summary(result.logs)
+
+    assert result.dataframe["JobRole"].tolist() == ["Manager"] * 6
+    assert case_log.mapping == {
+        "Manager": "Manager",
+        "manager": "Manager",
+        "MANAGER": "Manager",
+    }
+    assert case_log.mapping_counts == {"Manager": 3, "manager": 2, "MANAGER": 1}
+    assert original.equals(original_copy)
+    assert hashlib.sha256(source.read_bytes()).digest() == source_hash
+    assert len(summary) == 2
+    assert all("Manager" not in line and "manager" not in line for line in summary)
+
+
+def test_case_normalization_keeps_lowercase_when_it_is_most_frequent(tmp_path):
+    dataframe = pd.DataFrame({"role": ["manager"] * 3 + ["Manager"] * 2})
+
+    result = clean_table(dataframe, "lowercase-role", tmp_path)
+
+    assert result.dataframe["role"].tolist() == ["manager"] * 5
+    case_log = next(entry for entry in result.logs if entry.operation == "normalize_case")
+    assert case_log.mapping == {"manager": "manager", "Manager": "manager"}
+    assert case_log.mapping_counts == {"manager": 3, "Manager": 2}
 
 
 def test_currency_conversion_and_95_percent_failed_parse_report(tmp_path):

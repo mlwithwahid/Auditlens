@@ -1,7 +1,7 @@
 """Deterministic, allow-listed dataset cleaning."""
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -38,6 +38,7 @@ class CleaningLog(BaseModel):
     example_before: str | None = None
     example_after: str | None = None
     mapping: dict[str, str] = Field(default_factory=dict)
+    mapping_counts: dict[str, int] = Field(default_factory=dict)
     flagged: bool = False
     note: str | None = None
     inference: dict[str, str | int] | None = None
@@ -141,6 +142,7 @@ def _record(
     before: object | None = None,
     after: object | None = None,
     mapping: dict[str, str] | None = None,
+    mapping_counts: dict[str, int] | None = None,
     flagged: bool = False,
     note: str | None = None,
     inference: dict[str, str | int] | None = None,
@@ -156,6 +158,7 @@ def _record(
         example_before=_masked(before) if before is not None else None,
         example_after=_masked(after) if after is not None else None,
         mapping=mapping or {},
+        mapping_counts=mapping_counts or {},
         flagged=flagged,
         note=note,
         inference=inference,
@@ -268,17 +271,28 @@ def _normalize_case(dataframe: pd.DataFrame) -> list[CleaningLog]:
         if not all(any(char.isalpha() for char in value) for value in distinct_values):
             continue
 
-        mapping = {value: value.casefold() for value in distinct_values}
-        canonical_values = set(mapping.values())
+        canonical_forms = {value.casefold() for value in distinct_values}
         if (
-            len(canonical_values) > SMALL_CANONICAL_SET_LIMIT
-            or len(canonical_values) == len(distinct_values)
+            len(canonical_forms) > SMALL_CANONICAL_SET_LIMIT
+            or len(canonical_forms) == len(distinct_values)
         ):
             continue
 
+        variant_counts = Counter(series.dropna().tolist())
+        variants_by_form: dict[str, list[str]] = defaultdict(list)
+        for value in distinct_values:
+            variants_by_form[value.casefold()].append(value)
+        canonical_by_form = {
+            form: min(variants, key=lambda value: (-variant_counts[value], value))
+            for form, variants in variants_by_form.items()
+        }
+        mapping = {
+            value: canonical_by_form[value.casefold()]
+            for value in distinct_values
+        }
         original_values = series.tolist()
         normalized_values = [
-            value.casefold() if isinstance(value, str) else value
+            mapping.get(value, value) if isinstance(value, str) else value
             for value in original_values
         ]
         changed_positions = [
@@ -302,6 +316,7 @@ def _normalize_case(dataframe: pd.DataFrame) -> list[CleaningLog]:
             before=before,
             after=after,
             mapping=mapping,
+            mapping_counts=dict(variant_counts),
         ))
     return logs
 

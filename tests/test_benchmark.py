@@ -370,7 +370,7 @@ def test_repeat_saves_each_run_and_prints_pass_and_accuracy_aggregation(
     results = sorted(results_directory.glob("*.json"))
     assert len(results) == 3
     assert all(
-        json.loads(path.read_text(encoding="utf-8"))["cleaning_version"] == 2
+        json.loads(path.read_text(encoding="utf-8"))["cleaning_version"] == 3
         for path in results
     )
     output = capsys.readouterr().out
@@ -1018,7 +1018,7 @@ def test_retry_provider_errors_merges_only_failed_records(monkeypatch, tmp_path)
     assert payload["retry_of"] == str(source_path)
     assert payload["run_kind"] == "full"
     assert payload["provider_error_count"] == 0
-    assert payload["cleaning_version"] == 2
+    assert payload["cleaning_version"] == 3
     assert payload["clean_on"] is False
 
 

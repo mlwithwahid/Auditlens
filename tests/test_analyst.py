@@ -108,7 +108,7 @@ def test_cleaning_precedes_profile_and_summary_reaches_analyst(tmp_path):
     region = next(column for column in profile_payload["columns"] if column["name"] == "Region")
     assert amount["inferred_type"] == "float"
     assert amount["min_value"] == 1234.5
-    assert region["samples"] == ["north"]
+    assert region["samples"] == ["NORTH"]
     assert any("strip_whitespace" in line for line in profile_payload["cleaning_summary"])
     assert any("currency_to_float" in line for line in profile_payload["cleaning_summary"])
     assert any("normalize_case" in line for line in profile_payload["cleaning_summary"])
