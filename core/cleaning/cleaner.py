@@ -13,9 +13,13 @@ from pydantic import BaseModel, ConfigDict, Field
 CURRENCY_PATTERN = re.compile(
     r"^\s*(?:\$\s*)?([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*$"
 )
-DATE_PATTERN = re.compile(r"^\d{1,4}[-/]\d{1,2}[-/]\d{1,4}$")
+DATE_TEXT_PATTERN = re.compile(
+    r"^(?:\d{1,4}[-/]\d{1,2}[-/]\d{1,4}|\d{1,2}-[A-Za-z]{3,9}-\d{4}"
+    r"|[A-Za-z]{3,9}\s+\d{1,2},\s+\d{4})$"
+)
 SMALL_CANONICAL_SET_LIMIT = 10
 MIN_CURRENCY_PARSE_RATE = 0.95
+MIN_DATE_INFERENCE_VALUES = 50
 
 
 class CleaningLog(BaseModel):
@@ -36,6 +40,9 @@ class CleaningLog(BaseModel):
     mapping: dict[str, str] = Field(default_factory=dict)
     flagged: bool = False
     note: str | None = None
+    inference: dict[str, str | int] | None = None
+    unambiguous_count: int | None = Field(default=None, ge=0)
+    ambiguous_count: int | None = Field(default=None, ge=0)
 
 
 @dataclass(frozen=True)
@@ -67,27 +74,54 @@ def _parse_currency(value: str) -> float | None:
     return float(match.group(1).replace(",", ""))
 
 
-def _parse_date(value: str) -> tuple[pd.Timestamp | None, str | None]:
-    if re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}", value):
+def _parse_date(
+    value: str,
+    convention: Literal["month-first", "day-first"] | None = None,
+) -> tuple[pd.Timestamp | None, str | None]:
+    named_formats = ("%d-%b-%Y", "%d-%B-%Y", "%b %d, %Y", "%B %d, %Y")
+    for date_format in named_formats:
         try:
-            return pd.Timestamp(datetime.strptime(value, "%Y-%m-%d")), None
+            return pd.Timestamp(datetime.strptime(value, date_format)), None
         except ValueError:
-            return None, "invalid"
-    if re.fullmatch(r"\d{4}/\d{1,2}/\d{1,2}", value):
+            continue
+
+    year_first = re.fullmatch(r"(\d{4})([-/])(\d{1,2})\2(\d{1,2})", value)
+    if year_first is not None:
         try:
-            return pd.Timestamp(datetime.strptime(value, "%Y/%m/%d")), None
+            return pd.Timestamp(datetime.strptime(
+                value,
+                "%Y-%m-%d" if year_first.group(2) == "-" else "%Y/%m/%d",
+            )), None
         except ValueError:
             return None, "invalid"
 
-    match = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{4})", value)
-    if match is None:
+    numeric = re.fullmatch(r"(\d{1,2})([-/])(\d{1,2})\2(\d{4})", value)
+    if numeric is None:
         return None, "invalid"
-    first, second, year = (int(part) for part in match.groups())
-    if first <= 12 and second <= 12:
-        return None, "ambiguous"
-    date_format = "%d/%m/%Y" if first > 12 else "%m/%d/%Y"
+    first, second = int(numeric.group(1)), int(numeric.group(3))
+    separator = numeric.group(2)
+    if not 1 <= first <= 31 or not 1 <= second <= 31:
+        return None, "invalid"
+    if first > 12 and second <= 12:
+        date_format = f"%d{separator}%m{separator}%Y"
+        classification = "day-first"
+    elif second > 12 and first <= 12:
+        date_format = f"%m{separator}%d{separator}%Y"
+        classification = "month-first"
+    elif first <= 12 and second <= 12:
+        if convention is None:
+            return None, "ambiguous"
+        date_format = (
+            f"%m{separator}%d{separator}%Y"
+            if convention == "month-first"
+            else f"%d{separator}%m{separator}%Y"
+        )
+        classification = "ambiguous"
+    else:
+        return None, "invalid"
+
     try:
-        return pd.Timestamp(datetime.strptime(value, date_format)), None
+        return pd.Timestamp(datetime.strptime(value, date_format)), classification
     except ValueError:
         return None, "invalid"
 
@@ -109,6 +143,9 @@ def _record(
     mapping: dict[str, str] | None = None,
     flagged: bool = False,
     note: str | None = None,
+    inference: dict[str, str | int] | None = None,
+    unambiguous_count: int | None = None,
+    ambiguous_count: int | None = None,
 ) -> CleaningLog:
     return CleaningLog(
         operation=operation,
@@ -121,6 +158,9 @@ def _record(
         mapping=mapping or {},
         flagged=flagged,
         note=note,
+        inference=inference,
+        unambiguous_count=unambiguous_count,
+        ambiguous_count=ambiguous_count,
     )
 
 
@@ -221,7 +261,7 @@ def _normalize_case(dataframe: pd.DataFrame) -> list[CleaningLog]:
         if not _is_text_series(series):
             continue
         distinct_values = list(series.dropna().unique())
-        if any(DATE_PATTERN.fullmatch(value) for value in distinct_values):
+        if any(DATE_TEXT_PATTERN.fullmatch(value) for value in distinct_values):
             continue
         if any("$" in value or "," in value for value in distinct_values):
             continue
@@ -273,6 +313,8 @@ def _convert_currency(dataframe: pd.DataFrame) -> list[CleaningLog]:
         if not _is_text_series(series):
             continue
         values = series.dropna()
+        if any(DATE_TEXT_PATTERN.fullmatch(value) for value in values):
+            continue
         if not any("$" in value or "," in value for value in values):
             continue
 
@@ -328,38 +370,78 @@ def _convert_dates(dataframe: pd.DataFrame) -> list[CleaningLog]:
         if not _is_text_series(series):
             continue
         values = series.dropna()
-        if not any(DATE_PATTERN.fullmatch(value) for value in values):
+        if not any(DATE_TEXT_PATTERN.fullmatch(value) for value in values):
             continue
 
         parsed_results = [_parse_date(value) for value in values.tolist()]
-        ambiguous = [
+        ambiguous_positions = [
             position
             for position, (_, reason) in enumerate(parsed_results)
             if reason == "ambiguous"
         ]
-        failures = [
+        month_first_count = sum(reason == "month-first" for _, reason in parsed_results)
+        day_first_count = sum(reason == "day-first" for _, reason in parsed_results)
+        unambiguous_count = month_first_count + day_first_count
+        inference = None
+        if (
+            ambiguous_positions
+            and unambiguous_count >= MIN_DATE_INFERENCE_VALUES
+            and bool(month_first_count) != bool(day_first_count)
+        ):
+            convention = "month-first" if month_first_count else "day-first"
+            for position in ambiguous_positions:
+                parsed_results[position] = _parse_date(
+                    values.iloc[position],
+                    convention=convention,
+                )
+            inference = {
+                "type": "INFERENCE",
+                "convention": convention,
+                "unambiguous_count": unambiguous_count,
+                "ambiguous_count_resolved": len(ambiguous_positions),
+            }
+
+        unresolved_positions = [
+            position
+            for position, (parsed, reason) in enumerate(parsed_results)
+            if parsed is None and reason == "ambiguous"
+        ]
+        failure_positions = [
             position
             for position, (_, reason) in enumerate(parsed_results)
             if reason == "invalid"
         ]
-        if ambiguous or failures:
-            first_position = ambiguous[0] if ambiguous else failures[0]
+        failures = len(failure_positions)
+        if unresolved_positions or failure_positions:
+            first_position = min(unresolved_positions + failure_positions)
             before = values.iloc[first_position]
+            note_parts = [
+                f"{len(unresolved_positions)} ambiguous value(s) remain unresolved",
+                f"{failures} value(s) failed date parsing",
+                f"{unambiguous_count} unambiguous value(s) supplied convention evidence",
+            ]
+            if inference is not None:
+                note_parts.append(
+                    f"{inference['convention']} inference resolved "
+                    f"{inference['ambiguous_count_resolved']} ambiguous value(s)"
+                )
             note = (
-                "Both day-first and month-first interpretations are plausible; "
-                "column left unchanged."
-                if ambiguous
-                else f"{len(failures)} value(s) failed date parsing; column left unchanged."
+                "Date parsing unresolved: "
+                + "; ".join(note_parts)
+                + "; column left unchanged."
             )
             logs.append(_record(
                 "parse_date",
                 str(column),
-                failures=len(failures),
+                failures=failures,
                 non_missing_count=len(values),
                 before=before,
                 after=before,
                 flagged=True,
                 note=note,
+                inference=inference,
+                unambiguous_count=unambiguous_count,
+                ambiguous_count=len(ambiguous_positions),
             ))
             continue
 
@@ -380,6 +462,9 @@ def _convert_dates(dataframe: pd.DataFrame) -> list[CleaningLog]:
             non_missing_count=len(values),
             before=values.iloc[0],
             after=parsed_results[0][0],
+            inference=inference,
+            unambiguous_count=unambiguous_count,
+            ambiguous_count=len(ambiguous_positions),
         ))
     return logs
 
@@ -409,9 +494,29 @@ def cleaning_summary(logs: list[CleaningLog]) -> list[str]:
         if entry.flagged:
             flagged_logs.append(entry)
         elif entry.cells_changed:
-            changed_by_operation[entry.operation].append(entry)
+            if entry.operation != "parse_date":
+                changed_by_operation[entry.operation].append(entry)
 
     summary = []
+    for entry in logs:
+        if entry.operation != "parse_date" or entry.flagged or not entry.cells_changed:
+            continue
+        if entry.inference is None:
+            inference_text = (
+                "no convention inference applied; "
+                f"{entry.unambiguous_count or 0} unambiguous value(s), "
+                f"{entry.ambiguous_count or 0} ambiguous value(s) resolved"
+            )
+        else:
+            inference_text = (
+                f"INFERENCE applied: {entry.inference['convention']}; "
+                f"{entry.inference['unambiguous_count']} unambiguous value(s), "
+                f"{entry.inference['ambiguous_count_resolved']} ambiguous value(s) resolved"
+            )
+        summary.append(
+            f"Date column {entry.column} is already datetime; {inference_text}; "
+            f"{entry.cells_changed} non-missing value(s) parsed."
+        )
     for operation, entries in sorted(changed_by_operation.items()):
         columns = list(dict.fromkeys(entry.column for entry in entries))
         column_list = ", ".join(columns[:5])
@@ -421,12 +526,21 @@ def cleaning_summary(logs: list[CleaningLog]) -> list[str]:
             f"{operation} on {column_list}: "
             f"{sum(entry.cells_changed for entry in entries)} cell(s) changed."
         )
-    summary.extend(
-        (
-            f"FLAGGED {entry.operation} on {entry.column}: "
-            f"{entry.failed_to_parse_count} failure(s) "
-            f"({entry.failed_to_parse_share:.1%}); unchanged. {entry.note or ''}"
-        ).strip()
-        for entry in flagged_logs
-    )
+    for entry in flagged_logs:
+        if entry.operation == "parse_date":
+            summary.append(
+                f"DATE PARSING UNRESOLVED on {entry.column}: "
+                f"{entry.unambiguous_count or 0} unambiguous value(s), "
+                f"{entry.ambiguous_count or 0} ambiguous value(s), "
+                f"{entry.failed_to_parse_count} failed value(s) "
+                f"({entry.failed_to_parse_share:.1%}); unchanged. {entry.note or ''}"
+            )
+        else:
+            summary.append(
+                (
+                    f"FLAGGED {entry.operation} on {entry.column}: "
+                    f"{entry.failed_to_parse_count} failure(s) "
+                    f"({entry.failed_to_parse_share:.1%}); unchanged. {entry.note or ''}"
+                ).strip()
+            )
     return summary or ["No cleaning changes or flags."]

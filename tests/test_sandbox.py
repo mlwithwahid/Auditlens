@@ -81,6 +81,20 @@ def test_runs_pandas_code_and_prints_json(tmp_path):
 
 
 @pytest.mark.docker
+def test_pinned_pandas_parses_already_datetime_series_with_explicit_format(tmp_path):
+    result = run_code(
+        "import pandas as pd\n"
+        "assert pd.__version__ == '2.3.3'\n"
+        "df = pd.DataFrame({'date': pd.to_datetime(['2024-01-02'])})\n"
+        "parsed = pd.to_datetime(df['date'], format='%m/%d/%Y')\n"
+        "assert parsed.equals(df['date'])",
+        tmp_path,
+    )
+
+    assert result.ok, result.stderr
+
+
+@pytest.mark.docker
 def test_network_access_fails(tmp_path):
     result = run_code(
         "from urllib.request import urlopen\n"

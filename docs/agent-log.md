@@ -82,3 +82,13 @@
 - Changed: allow-listed cleaning, Pydantic logs, analyst profile summary, benchmark cleaning ablation, and synthetic tests
 - Tests: pytest -q 135 passed; ruff check . passed
 - Left open: none
+
+## 19-12-2026 - Order Date parsing diagnosis
+- Changed: appended this read-only diagnosis; no implementation or dataset changes
+- Tests: not run; read-only diagnosis
+- Left open: choose between cell-wise date cleaning, an explicit analyst parsing rule, or unparsed-count disclosure
+
+## 20-12-2026 - date parsing and benchmark repeats
+- Changed: core/cleaning/cleaner.py, scripts/run_benchmark.py, tests/test_cleaning.py, tests/test_benchmark.py, tests/test_sandbox.py, docs/agent-log.md
+- Tests: pytest -q 143 passed (Docker); ruff check . passed
+- Left open: none

@@ -59,6 +59,7 @@ COST_ESTIMATE_LIMITS = {
     "output_tokens_per_call": 4_000,
     "attempts_per_question": 3,
 }
+CLEANING_VERSION = 2
 SCORED_RESUME_STATUSES = {
     "correct",
     "wrong_answer",
@@ -1064,7 +1065,10 @@ def _compare_results(results_directory: Path | None = None) -> None:
         print(f"No saved benchmark results found in {results_directory}.")
         return
 
-    latest_by_group: dict[tuple[str, str, bool], tuple[float, str, dict[str, object]]] = {}
+    latest_by_group: dict[
+        tuple[str, str, bool, int],
+        tuple[float, str, dict[str, object]],
+    ] = {}
     unknown_files: list[str] = []
     for path in files:
         try:
@@ -1078,6 +1082,14 @@ def _compare_results(results_directory: Path | None = None) -> None:
             or not isinstance(payload.get("provider_error_count"), int)
             or isinstance(payload.get("provider_error_count"), bool)
             or payload.get("provider_error_count") < 0
+        ):
+            unknown_files.append(path.name)
+            continue
+        cleaning_version = payload.get("cleaning_version")
+        if (
+            not isinstance(cleaning_version, int)
+            or isinstance(cleaning_version, bool)
+            or cleaning_version <= 0
         ):
             unknown_files.append(path.name)
             continue
@@ -1096,7 +1108,10 @@ def _compare_results(results_directory: Path | None = None) -> None:
             unknown_files.append(path.name)
             continue
 
-        grouped_records: dict[tuple[str, str, bool], list[dict[str, object]]] = defaultdict(list)
+        grouped_records: dict[
+            tuple[str, str, bool, int],
+            list[dict[str, object]],
+        ] = defaultdict(list)
         for record in payload["results"]:
             if not isinstance(record, dict):
                 raise ValueError(f"Invalid question record in benchmark result {path}.")
@@ -1113,7 +1128,7 @@ def _compare_results(results_directory: Path | None = None) -> None:
                 or attempts < 0
             ):
                 raise ValueError(f"Invalid question record in benchmark result {path}.")
-            grouped_records[(dataset, variant, clean_on)].append(record)
+            grouped_records[(dataset, variant, clean_on, cleaning_version)].append(record)
 
         created_at = payload.get("created_at")
         try:
@@ -1142,13 +1157,14 @@ def _compare_results(results_directory: Path | None = None) -> None:
     if unknown_files:
         print(
             "Note: excluded results with unknown run metadata "
-            "(missing or invalid run_kind/provider_error_count/clean_on): "
+            "(missing or invalid run_kind/provider_error_count/clean_on/cleaning_version): "
             + ", ".join(unknown_files)
         )
     headings = (
         "Dataset",
         "Variant",
         "Cleaning",
+        "Cleaning version",
         "Accuracy all",
         "Accuracy excluding provider_error",
         "Provider errors",
@@ -1156,7 +1172,9 @@ def _compare_results(results_directory: Path | None = None) -> None:
         "Latest run",
     )
     rows = []
-    for (dataset, variant, clean_on), (_, filename, stats) in sorted(latest_by_group.items()):
+    for (dataset, variant, clean_on, cleaning_version), (_, filename, stats) in sorted(
+        latest_by_group.items()
+    ):
         questions = int(stats["questions"])
         provider_error_count = int(stats["provider_error_count"])
         attempted = int(stats["attempted"])
@@ -1175,6 +1193,7 @@ def _compare_results(results_directory: Path | None = None) -> None:
             dataset,
             variant,
             "on" if clean_on else "off",
+            str(cleaning_version),
             accuracy_all,
             accuracy_without_provider_errors,
             str(provider_error_count),
@@ -1309,6 +1328,7 @@ def _retry_provider_errors(
     )
     merged_payload.update({
         "created_at": datetime.now().astimezone().isoformat(),
+        "cleaning_version": CLEANING_VERSION,
         "dry_run": False,
         "clean_on": clean_on,
         "complete": merged_complete,
@@ -1335,7 +1355,7 @@ def _retry_provider_errors(
     return result_path
 
 
-def run_benchmark(
+def _run_benchmark_once(
     *,
     dataset: str = "all",
     variant: str | None = None,
@@ -1350,6 +1370,7 @@ def run_benchmark(
     results_directory: Path = RESULTS_DIRECTORY,
     summary_file: Path = SUMMARY_FILE,
     sleep: Callable[[float], None] = time.sleep,
+    budget_multiplier: int = 1,
 ) -> Path:
     if dataset not in {"superstore", "hr", "all"}:
         raise ValueError(f"Unsupported dataset: {dataset}")
@@ -1404,9 +1425,13 @@ def run_benchmark(
         remaining_count = sum(
             case.question_id not in record_by_id for case in selected_cases
         )
-        estimate = _worst_case_cost(remaining_count, models[selected_model])
+        estimate = (
+            _worst_case_cost(remaining_count, models[selected_model])
+            * budget_multiplier
+        )
         print(
             f"Real-run preflight: model={selected_model}, questions={remaining_count}, "
+            f"repeats={budget_multiplier}, "
             f"worst-case estimate=${estimate:.8f}, MAX_SPEND_USD=${max_spend:.8f}. "
             "Estimate only; actual usage may differ."
         )
@@ -1497,6 +1522,7 @@ def run_benchmark(
         )
         result_payload = {
             "created_at": datetime.now().astimezone().isoformat(),
+            "cleaning_version": CLEANING_VERSION,
             "dataset": dataset,
             "variant": selected_variant,
             "model": selected_model,
@@ -1558,6 +1584,86 @@ def run_benchmark(
     return result_path
 
 
+def _print_repeat_summary(result_paths: Sequence[Path]) -> None:
+    passes_by_question: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    accuracies: list[float] = []
+    for path in result_paths:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise ValueError(f"Could not read repeated benchmark result {path}.") from error
+        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+            raise ValueError(f"Repeated benchmark result has no results list: {path}")
+        summary = payload.get("summary")
+        accuracy = summary.get("accuracy") if isinstance(summary, dict) else None
+        if isinstance(accuracy, (int, float)) and not isinstance(accuracy, bool):
+            accuracies.append(float(accuracy))
+        for record in payload["results"]:
+            if not isinstance(record, dict) or not isinstance(record.get("id"), str):
+                raise ValueError(f"Invalid question record in repeated result {path}.")
+            counts = passes_by_question[record["id"]]
+            counts[1] += 1
+            counts[0] += record.get("status") == "correct"
+
+    print(f"Repeat summary ({len(result_paths)} runs):")
+    for question_id, (passed, _) in sorted(passes_by_question.items()):
+        print(f"  {question_id}: {passed}/{len(result_paths)} passes")
+    if accuracies:
+        print(
+            "Overall accuracy across runs: "
+            f"mean={sum(accuracies) / len(accuracies):.2%}, "
+            f"min={min(accuracies):.2%}, max={max(accuracies):.2%}"
+        )
+    else:
+        print("Overall accuracy across runs: n/a")
+
+
+def run_benchmark(
+    *,
+    dataset: str = "all",
+    variant: str | None = None,
+    limit: int | None = None,
+    ids: Sequence[str] | None = None,
+    dry_run: bool = False,
+    clean: bool = True,
+    model: str | None = None,
+    resume: Path | None = None,
+    label: str | None = None,
+    record: bool = False,
+    results_directory: Path = RESULTS_DIRECTORY,
+    summary_file: Path = SUMMARY_FILE,
+    sleep: Callable[[float], None] = time.sleep,
+    repeat: int = 1,
+) -> Path:
+    if not isinstance(repeat, int) or isinstance(repeat, bool) or repeat <= 0:
+        raise ValueError("--repeat must be a positive integer.")
+    if repeat > 1 and resume is not None:
+        raise ValueError("--repeat cannot be combined with --resume.")
+
+    result_paths = [
+        _run_benchmark_once(
+            dataset=dataset,
+            variant=variant,
+            limit=limit,
+            ids=ids,
+            dry_run=dry_run,
+            clean=clean,
+            model=model,
+            resume=resume,
+            label=label,
+            record=record,
+            results_directory=results_directory,
+            summary_file=summary_file,
+            sleep=sleep,
+            budget_multiplier=repeat,
+        )
+        for _ in range(repeat)
+    ]
+    if repeat > 1:
+        _print_repeat_summary(result_paths)
+    return result_paths[-1]
+
+
 def _parse_limit(value: str) -> int:
     try:
         limit = int(value)
@@ -1577,6 +1683,16 @@ def _parse_ids(value: str) -> list[str]:
     return ids
 
 
+def _parse_repeat(value: str) -> int:
+    try:
+        repeat = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("--repeat must be a positive integer.") from error
+    if repeat <= 0:
+        raise argparse.ArgumentTypeError("--repeat must be a positive integer.")
+    return repeat
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1593,6 +1709,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="RESULTS_FILE",
     )
     parser.add_argument("--limit", type=_parse_limit)
+    parser.add_argument(
+        "--repeat",
+        type=_parse_repeat,
+        default=1,
+        help="Run the selected questions N times, saving one results file per run.",
+    )
     parser.add_argument("--ids", type=_parse_ids)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
@@ -1648,6 +1770,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             resume=args.resume,
             label=args.label,
             record=args.record,
+            repeat=args.repeat,
         )
     except BenchmarkPreflightError as error:
         print(str(error), file=sys.stderr)

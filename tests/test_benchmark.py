@@ -80,6 +80,8 @@ def test_cli_accepts_all_requested_options():
         "hr",
         "--limit",
         "3",
+        "--repeat",
+        "4",
         "--ids",
         "h001,h002",
         "--dry-run",
@@ -97,6 +99,7 @@ def test_cli_accepts_all_requested_options():
 
     assert args.dataset == "hr"
     assert args.limit == 3
+    assert args.repeat == 4
     assert args.ids == ["h001", "h002"]
     assert args.dry_run
     assert args.model == "fake-small"
@@ -330,6 +333,51 @@ def test_dry_run_resume_skips_previously_scored_questions(monkeypatch, tmp_path)
 
     assert [record["id"] for record in second_results] == ["q001", "q002"]
     assert providers[1].calls == 1
+
+
+def test_repeat_saves_each_run_and_prints_pass_and_accuracy_aggregation(
+    monkeypatch, tmp_path, capsys
+):
+    _configure_dry_run(monkeypatch, tmp_path, [_question("q001")])
+    statuses = iter(["correct", "wrong_answer", "correct"])
+    monkeypatch.setattr(
+        run_benchmark,
+        "_prepare_agent",
+        lambda *_args, **_kwargs: (object(), object()),
+    )
+    monkeypatch.setattr(
+        run_benchmark,
+        "_run_case",
+        lambda case, *_args, **_kwargs: {
+            "id": case.question_id,
+            "category": case.question["category"],
+            "status": next(statuses),
+            "attempts": 1,
+            "latency": 0.1,
+            "cost": 0,
+        },
+    )
+    results_directory = tmp_path / "results"
+
+    run_benchmark.run_benchmark(
+        dataset="superstore",
+        dry_run=True,
+        results_directory=results_directory,
+        summary_file=tmp_path / "summary.md",
+        repeat=3,
+    )
+
+    results = sorted(results_directory.glob("*.json"))
+    assert len(results) == 3
+    assert all(
+        json.loads(path.read_text(encoding="utf-8"))["cleaning_version"] == 2
+        for path in results
+    )
+    output = capsys.readouterr().out
+    assert "q001: 2/3 passes" in output
+    assert "mean=66.67%" in output
+    assert "min=0.00%" in output
+    assert "max=100.00%" in output
 
 
 def test_no_clean_flag_is_forwarded_and_recorded(monkeypatch, tmp_path):
@@ -616,6 +664,24 @@ def test_cost_estimate_refuses_to_start_above_cap(monkeypatch, tmp_path, capsys)
     assert not (tmp_path / "results").exists()
 
 
+def test_repeat_cost_estimate_multiplies_before_starting(monkeypatch, tmp_path, capsys):
+    _configure_dry_run(monkeypatch, tmp_path, [_question("q001")])
+    monkeypatch.setattr(run_benchmark, "load_api_key", lambda _provider: "loaded")
+    monkeypatch.setenv("MAX_SPEND_USD", "0.05")
+
+    with pytest.raises(run_benchmark.BenchmarkPreflightError, match="0.08700000"):
+        run_benchmark.run_benchmark(
+            dataset="superstore",
+            limit=1,
+            repeat=2,
+            model="gemini-3.5-flash-lite",
+            results_directory=tmp_path / "results",
+        )
+
+    assert "worst-case estimate=$0.08700000" in capsys.readouterr().out
+    assert not (tmp_path / "results").exists()
+
+
 def test_cost_estimate_uses_approved_token_limits():
     assert run_benchmark._worst_case_cost(
         1,
@@ -744,6 +810,7 @@ def test_compare_reads_saved_results_without_model_or_provider_setup(
     results_dir.mkdir()
     (results_dir / "clean.json").write_text(json.dumps({
         "created_at": "2026-12-18T12:00:00+05:30",
+        "cleaning_version": 2,
         "dataset": "superstore",
         "variant": "clean",
         "model": "fake-small",
@@ -759,6 +826,7 @@ def test_compare_reads_saved_results_without_model_or_provider_setup(
     }), encoding="utf-8")
     (results_dir / "messy.json").write_text(json.dumps({
         "created_at": "2026-12-18T12:01:00+05:30",
+        "cleaning_version": 2,
         "dataset": "superstore",
         "variant": "superstore_format_noise",
         "model": "fake-small",
@@ -807,6 +875,7 @@ def test_compare_uses_latest_full_real_run_and_excludes_legacy_files(
         "variant": "clean",
         "dry_run": False,
         "complete": True,
+        "cleaning_version": 2,
     }
 
     def write_result(name, metadata, statuses):
@@ -856,6 +925,16 @@ def test_compare_uses_latest_full_real_run_and_excludes_legacy_files(
         },
         ["correct", "wrong_answer"],
     )
+    write_result(
+        "v1_latest.json",
+        {
+            "created_at": "2026-12-19T12:04:00+05:30",
+            "run_kind": "full",
+            "provider_error_count": 0,
+            "cleaning_version": 1,
+        },
+        ["correct"],
+    )
     monkeypatch.setattr(run_benchmark, "RESULTS_DIRECTORY", results_dir)
 
     assert run_benchmark.main(["--compare"]) == 0
@@ -868,10 +947,14 @@ def test_compare_uses_latest_full_real_run_and_excludes_legacy_files(
     assert "dry.json" not in output
     assert "partial.json" not in output
     assert "Provider errors" in output
+    assert "Cleaning version" in output
     assert "50.00%" in output
     assert "100.00%" in output
-    data_row = next(line for line in output.splitlines() if line.startswith("hr "))
-    assert data_row.split("|")[5].strip() == "1"
+    data_row = next(
+        line for line in output.splitlines()
+        if line.startswith("hr ") and line.split("|")[3].strip() == "2"
+    )
+    assert data_row.split("|")[6].strip() == "1"
 
 
 def test_retry_provider_errors_merges_only_failed_records(monkeypatch, tmp_path):
@@ -935,6 +1018,7 @@ def test_retry_provider_errors_merges_only_failed_records(monkeypatch, tmp_path)
     assert payload["retry_of"] == str(source_path)
     assert payload["run_kind"] == "full"
     assert payload["provider_error_count"] == 0
+    assert payload["cleaning_version"] == 2
     assert payload["clean_on"] is False
 
 
