@@ -117,3 +117,8 @@
 - Changed: core/verify rules model, SQL table checks, cleaning gate, comparator comment, exports, and verifier tests
 - Tests: pytest -q 207 passed; ruff check . passed
 - Left open: SQL table checks are lexical; call pre_execution_gate before executing verifier SQL
+
+## 20-12-2026 - verifier Stage B1
+- Changed: verifier agent and fixed SQL runner, ledger metadata, cleaning version, and FakeProvider/Docker tests
+- Tests: pytest -q 227 passed (Docker); ruff check . passed
+- Left open: --verifier-model CLI deferred; list answers unsupported by design

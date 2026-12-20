@@ -120,6 +120,9 @@ class LedgerEntry(BaseModel):
     analyst_code_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     verifier_sql: str | None
     cleaning_flags_for_columns_used: list[CleaningFlag]
+    cleaning_version: str = Field(min_length=1)
+    verifier_model: str = Field(min_length=1)
+    verifier_cost_usd: float = Field(ge=0)
 
 
 def load_rules(path: Path = DEFAULT_RULES_FILE) -> Rules:

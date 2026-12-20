@@ -13,6 +13,10 @@ def build_ledger_entries(
     analyst_figures: Sequence[Figure],
     comparison: Comparison,
     analyst_code: str,
+    *,
+    cleaning_version: str,
+    verifier_model: str,
+    verifier_cost_usd: float,
 ) -> list[LedgerEntry]:
     """Create one ledger entry per figure, aligned by list position."""
     if len(analyst_figures) != len(comparison.results):
@@ -38,5 +42,8 @@ def build_ledger_entries(
             analyst_code_hash=code_hash,
             verifier_sql=result.verifier_sql,
             cleaning_flags_for_columns_used=result.cleaning_flags_for_columns_used,
+            cleaning_version=cleaning_version,
+            verifier_model=verifier_model,
+            verifier_cost_usd=verifier_cost_usd,
         ))
     return entries

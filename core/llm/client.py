@@ -59,6 +59,21 @@ def _load_models(models_file: Path) -> dict[str, dict[str, object]]:
     return models if isinstance(models, dict) else {}
 
 
+def default_model(models_file: Path = DEFAULT_MODELS_FILE) -> str:
+    """Return the single model marked as the default in the model configuration."""
+    models = _load_models(Path(models_file))
+    defaults = [
+        name
+        for name, config in models.items()
+        if isinstance(config, dict) and config.get("default") is True
+    ]
+    if len(defaults) != 1:
+        raise ValueError(
+            f"Expected exactly one default model in {models_file}; found {len(defaults)}."
+        )
+    return defaults[0]
+
+
 def calculate_cost(
     model: str,
     input_tokens: int,
@@ -99,7 +114,10 @@ class LLMClient:
         if provider_registry is None:
             self.provider_registry = {
                 "fake": FakeProvider(),
-                "gemini": GeminiProvider(api_key_loader=lambda: load_api_key("gemini")),
+                "gemini": GeminiProvider(
+                    api_key_loader=lambda: load_api_key("gemini"),
+                    models_file=self.models_file,
+                ),
             }
         else:
             self.provider_registry = dict(provider_registry)
@@ -135,7 +153,7 @@ class LLMClient:
         cache_path = self.cache_dir / f"{_cache_key(model, messages)}.json"
         if cache_path.exists():
             payload = json.loads(cache_path.read_text(encoding="utf-8"))
-            completion = Completion(**payload)
+            completion = Completion(**payload, cost_usd=0.0)
             logger.info(
                 "model=%s input_tokens=%d output_tokens=%d "
                 "latency_ms=0.0 cost_usd=0.0 cache_hit=true",
@@ -161,6 +179,12 @@ class LLMClient:
             completion.input_tokens,
             completion.output_tokens,
             self.models_file,
+        )
+        completion = Completion(
+            text=completion.text,
+            input_tokens=completion.input_tokens,
+            output_tokens=completion.output_tokens,
+            cost_usd=cost,
         )
 
         cache_path.parent.mkdir(parents=True, exist_ok=True)

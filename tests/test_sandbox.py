@@ -3,8 +3,10 @@ import uuid
 
 import pytest
 
+from core.ingest import save_working_copy
 from core.sandbox.ast_check import check_code
 from core.sandbox.runner import run_code
+from core.verify.runner import run_sql
 
 
 @pytest.fixture
@@ -105,6 +107,33 @@ def test_network_access_fails(tmp_path):
 
     assert not result.ok
     assert result.exit_code != 0
+
+
+@pytest.mark.docker
+def test_fixed_verifier_runner_uses_parquet_and_inherits_network_isolation(tmp_path):
+    import pandas as pd
+
+    parquet_path = save_working_copy(
+        pd.DataFrame({"amount": [3, 4]}),
+        "verifier",
+        tmp_path,
+    )
+    outcome = run_sql(
+        "SELECT SUM(amount) AS total FROM data",
+        parquet_path,
+        [],
+    )
+    network_result = run_code(
+        "from urllib.request import urlopen\n"
+        "urlopen('https://example.com', timeout=2)",
+        parquet_path.parent,
+        timeout_s=5,
+    )
+
+    assert outcome.columns == ["total"]
+    assert outcome.rows == [[7]]
+    assert not network_result.ok
+    assert network_result.exit_code != 0
 
 
 @pytest.mark.docker

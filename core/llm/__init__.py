@@ -4,6 +4,7 @@ from .client import (
     UnknownModelError,
     calculate_cost,
     chat,
+    default_model,
 )
 from .fake import FakeProvider
 from .gemini import (
@@ -31,4 +32,5 @@ __all__ = [
     "UnknownModelError",
     "calculate_cost",
     "chat",
+    "default_model",
 ]

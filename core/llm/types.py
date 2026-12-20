@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 
@@ -7,6 +7,7 @@ class Completion:
     text: str
     input_tokens: int
     output_tokens: int
+    cost_usd: float = field(default=0.0, compare=False)
 
 
 class Provider(Protocol):
