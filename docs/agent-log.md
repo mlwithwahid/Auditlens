@@ -102,3 +102,8 @@
 - Changed: docs/agent-log.md; approved multi-figure verifier design only
 - Tests: not run; design-only stage
 - Left open: implementation is a separate stage; verifier prompt, rules, and benchmark questions remain user-owned
+
+## 20-12-2026 - verifier contracts and comparator
+- Changed: core/verify models, comparator, SQL validator, ledger, cleaning-flag mapping, and tests/test_verify.py
+- Tests: pytest -q 198 passed; ruff check . passed
+- Left open: remove single_figure_questions_only from user-owned rules.yaml before loading; verifier prompt and execution integration remain future work
