@@ -28,7 +28,7 @@ from core.agents import (
     Figure,
     RefusalResponse,
 )
-from core.agents.analyst import DEFAULT_PROMPT_FILE
+from core.agents.analyst import DEFAULT_PROMPT_FILE as DEFAULT_ANALYST_PROMPT_FILE
 from core.cleaning import CLEANING_VERSION as VERIFIER_CLEANING_VERSION
 from core.eval_scoring import ScoreOutcome, ScoreStatus, score_response
 from core.ingest import mask_text
@@ -47,6 +47,7 @@ from core.llm.gemini import (
     MissingAPIKeyError,
 )
 from core.llm.types import Completion, Provider
+from core.verify import DEFAULT_PROMPT_FILE as DEFAULT_VERIFIER_PROMPT_FILE
 from core.verify import (
     VerificationRun,
     cleaned_data_fingerprint,
@@ -532,7 +533,7 @@ def _prepare_agent(
     provider: Provider | None = DryRunProvider() if dry_run else None
     agent = AnalystAgent(
         provider=provider,
-        prompt_file=DEFAULT_PROMPT_FILE,
+        prompt_file=DEFAULT_ANALYST_PROMPT_FILE,
         models_file=models_file,
         cache_dir=cache_dir,
         spend_file=spend_file,
@@ -1828,6 +1829,39 @@ def _record_dataset_file(record: Mapping[str, object]) -> Path:
     return path
 
 
+def _load_debug_prompts() -> dict[str, tuple[str, str]]:
+    prompts = {}
+    for name, path in (
+        ("verifier", DEFAULT_VERIFIER_PROMPT_FILE),
+        ("analyst", DEFAULT_ANALYST_PROMPT_FILE),
+    ):
+        prompt = path.read_text(encoding="utf-8")
+        if not prompt.strip():
+            raise ValueError(f"Debug prompt is empty: {path}.")
+        prompts[name] = (prompt, hashlib.sha256(prompt.encode("utf-8")).hexdigest())
+    return prompts
+
+
+def _contains_prompt_hash(content: str, prompt_data: tuple[str, str]) -> bool:
+    prompt, expected_hash = prompt_data
+    start = content.find(prompt)
+    if start < 0:
+        return False
+    embedded_prompt = content[start : start + len(prompt)]
+    return hashlib.sha256(embedded_prompt.encode("utf-8")).hexdigest() == expected_hash
+
+
+def _debug_message_preview(
+    content: str,
+    debug_prompts: Mapping[str, tuple[str, str]],
+) -> str:
+    preview = content[:80]
+    for name, (prompt, _) in debug_prompts.items():
+        if prompt and prompt in preview:
+            preview = preview.replace(prompt, f"[{name} prompt redacted]")
+    return preview
+
+
 class _SpacedVerifierProvider:
     """Apply a minimum delay between verifier API calls and track provider usage."""
 
@@ -1839,12 +1873,14 @@ class _SpacedVerifierProvider:
         delay_s: float,
         sleep: Callable[[float], None],
         free_mode: bool,
+        debug_prompts: Mapping[str, tuple[str, str]] | None = None,
     ) -> None:
         self.delegate = delegate
         self.model = model
         self.delay_s = delay_s
         self.sleep = sleep
         self.free_mode = free_mode
+        self.debug_prompts = debug_prompts
         self.last_call_finished: float | None = None
         self.input_tokens = 0
         self.output_tokens = 0
@@ -1852,6 +1888,37 @@ class _SpacedVerifierProvider:
         self.call_count = 0
 
     def complete(self, messages: list[dict[str, str]], model: str) -> Completion:
+        if self.debug_prompts is not None:
+            print("[verify debug] " + json.dumps({
+                "messages": [
+                    {
+                        "role": message.get("role"),
+                        "character_count": len(message.get("content", "")),
+                        "sha256": hashlib.sha256(
+                            message.get("content", "").encode("utf-8")
+                        ).hexdigest(),
+                        "first_80": _debug_message_preview(
+                            message.get("content", ""),
+                            self.debug_prompts,
+                        ),
+                    }
+                    for message in messages
+                ],
+                "contains_verifier_prompt_hash": any(
+                    _contains_prompt_hash(
+                        message.get("content", ""),
+                        self.debug_prompts["verifier"],
+                    )
+                    for message in messages
+                ),
+                "contains_analyst_prompt_hash": any(
+                    _contains_prompt_hash(
+                        message.get("content", ""),
+                        self.debug_prompts["analyst"],
+                    )
+                    for message in messages
+                ),
+            }, ensure_ascii=False))
         if self.last_call_finished is not None and self.delay_s:
             elapsed = time.perf_counter() - self.last_call_finished
             if elapsed < self.delay_s:
@@ -1952,7 +2019,7 @@ def _invoke_verifier(
         question_id=question_id,
         verifier_model=verifier_model,
         provider=provider,
-        prompt_file=DEFAULT_PROMPT_FILE,
+        prompt_file=DEFAULT_VERIFIER_PROMPT_FILE,
         models_file=DEFAULT_MODELS_FILE,
         cache_dir=client_directory / "responses",
         spend_file=client_directory / "spend.json",
@@ -1967,9 +2034,23 @@ def _verify_results(
     results_directory: Path | None = None,
     cache_directory: Path | None = None,
     summary_file: Path | None = None,
+    ids: Sequence[str] | None = None,
+    debug_payload: bool = False,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Path:
     source_path, payload, records = _read_benchmark_results(results_file, results_directory)
+    if ids is not None:
+        requested_ids = set(ids)
+        available_ids = {str(record.get("id")) for record in records}
+        missing_ids = requested_ids - available_ids
+        if missing_ids:
+            raise ValueError(
+                f"Question id(s) not found in {source_path.name}: "
+                f"{', '.join(sorted(missing_ids))}."
+            )
+        records = [
+            record for record in records if str(record.get("id")) in requested_ids
+        ]
     cache_dir = cache_directory or (REPOSITORY_ROOT / VERIFICATION_CACHE_DIRECTORY)
     skipped: list[dict[str, object]] = []
     legacy_count = 0
@@ -2123,12 +2204,14 @@ def _verify_results(
                 api_key_loader=lambda: load_api_key("gemini"),
                 models_file=DEFAULT_MODELS_FILE,
             )
+        debug_prompts = _load_debug_prompts() if debug_payload else None
         spaced_provider = _SpacedVerifierProvider(
             delegate,
             selected_model,
             delay_s=0 if simulated else 4,
             sleep=sleep,
             free_mode=simulated,
+            debug_prompts=debug_prompts,
         )
 
     verification_questions: list[dict[str, object]] = []
@@ -2549,7 +2632,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="Run the selected questions N times, saving one results file per run.",
     )
-    parser.add_argument("--ids", type=_parse_ids)
+    parser.add_argument(
+        "--ids",
+        type=_parse_ids,
+        help="Select question ids for a benchmark run or --verify.",
+    )
+    parser.add_argument(
+        "--debug-payload",
+        action="store_true",
+        help="Print safe message metadata for each --verify model call.",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
         "--no-clean",
@@ -2565,13 +2657,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.debug_payload and not args.verify:
+        parser.error("--debug-payload can only be used with --verify.")
     if args.verify:
         try:
             _verify_results(
                 args.verify,
                 dry_run=args.dry_run,
                 verifier_model=args.verifier_model,
+                ids=args.ids,
+                debug_payload=args.debug_payload,
             )
         except BenchmarkPreflightError as error:
             print(str(error), file=sys.stderr)

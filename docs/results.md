@@ -277,3 +277,10 @@
 - Added verifier cost: $0.01246970; added latency/question: 13.015s
 - Dangerous cells: wrong/VERIFIED=[]; correct/MISMATCH=[]
 - Text UNVERIFIABLE share: {'unverifiable': 0, 'total': 0, 'share': None}; multi-row UNVERIFIABLE share: {'unverifiable': 0, 'total': 0, 'share': None}
+
+## 21-12-2026 - Verifier benchmark summary (20261221T101516064699+0530.json)
+- Verifier model: gemini-3.5-flash-lite; confusion matrix: {'correct': {'VERIFIED': 0, 'MISMATCH': 0, 'UNVERIFIABLE': 2}, 'wrong': {'VERIFIED': 0, 'MISMATCH': 0, 'UNVERIFIABLE': 3}}
+- Catch rate on wrong answers: 0.0; false-alarm rate on correct answers: 0.0; unverifiable rate: 1.0
+- Added verifier cost: $0.00000000; added latency/question: 4.600s
+- Dangerous cells: wrong/VERIFIED=[]; correct/MISMATCH=[]
+- Text UNVERIFIABLE share: {'unverifiable': 0, 'total': 0, 'share': None}; multi-row UNVERIFIABLE share: {'unverifiable': 0, 'total': 0, 'share': None}

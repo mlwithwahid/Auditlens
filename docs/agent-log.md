@@ -147,3 +147,8 @@
 - Changed: verifier parsing, failure-cache gating, ledger diagnostics/attempt counts, and focused tests
 - Tests: pytest -q 261 passed (Docker); ruff check . passed
 - Left open: none
+
+## 21-12-2026 - verifier payload isolation
+- Changed: scripts/run_benchmark.py and tests/test_benchmark.py; fixed verifier prompt selection and added --ids/--debug-payload
+- Tests: pytest -q 263 passed (Docker); ruff check . passed
+- Left open: none; response cache keys include model/messages and verifier calls bypass it

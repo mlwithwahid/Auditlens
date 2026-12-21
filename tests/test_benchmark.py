@@ -66,7 +66,7 @@ def _saved_verification_fixture(tmp_path, monkeypatch, records):
     prompt_file = tmp_path / "verifier_system.txt"
     prompt_file.write_text("Test verifier prompt", encoding="utf-8")
     monkeypatch.setattr(run_benchmark, "REPOSITORY_ROOT", root)
-    monkeypatch.setattr(run_benchmark, "DEFAULT_PROMPT_FILE", prompt_file)
+    monkeypatch.setattr(run_benchmark, "DEFAULT_VERIFIER_PROMPT_FILE", prompt_file)
     monkeypatch.setattr(run_benchmark, "RESULTS_DIRECTORY", results_dir)
     result_file = results_dir / "run.json"
     records = [
@@ -87,6 +87,7 @@ def _saved_verification_fixture(tmp_path, monkeypatch, records):
             "got": record.get("got", 10),
             "expected": record.get("expected", 10),
             "generated_code": record.get("generated_code", "PRIVATE_CODE_MARKER"),
+            "assumptions": record.get("assumptions", []),
         }
         for record in records
     ]
@@ -148,7 +149,7 @@ def _configure_dry_run(monkeypatch, tmp_path, questions):
     )
     prompt_file = tmp_path / "analyst_system.txt"
     prompt_file.write_text("Test prompt", encoding="utf-8")
-    monkeypatch.setattr(run_benchmark, "DEFAULT_PROMPT_FILE", prompt_file)
+    monkeypatch.setattr(run_benchmark, "DEFAULT_ANALYST_PROMPT_FILE", prompt_file)
     monkeypatch.setenv("MAX_SPEND_USD", "5")
     monkeypatch.setattr(run_benchmark, "DEFAULT_SPEND_FILE", tmp_path / "spend.json")
     return runtime
@@ -210,11 +211,16 @@ def test_cli_accepts_all_requested_options():
     verify_args = run_benchmark.build_parser().parse_args([
         "--verify",
         "latest",
+        "--ids",
+        "q001",
+        "--debug-payload",
         "--dry-run",
         "--verifier-model",
         "fake-small",
     ])
     assert verify_args.verify == "latest"
+    assert verify_args.ids == ["q001"]
+    assert verify_args.debug_payload
     assert verify_args.dry_run
     assert verify_args.verifier_model == "fake-small"
     mutate_args = run_benchmark.build_parser().parse_args([
@@ -224,6 +230,35 @@ def test_cli_accepts_all_requested_options():
         "fake-small",
     ])
     assert mutate_args.mutate == "saved.json"
+
+
+def test_verify_cli_passes_id_filter_and_debug_option(monkeypatch):
+    received = {}
+
+    def fake_verify(results_file, **options):
+        received["results_file"] = results_file
+        received.update(options)
+        return Path("unused.json")
+
+    monkeypatch.setattr(run_benchmark, "_verify_results", fake_verify)
+
+    assert run_benchmark.main([
+        "--verify",
+        "latest",
+        "--ids",
+        "q001",
+        "--debug-payload",
+    ]) == 0
+    assert received == {
+        "results_file": "latest",
+        "dry_run": False,
+        "verifier_model": None,
+        "ids": ["q001"],
+        "debug_payload": True,
+    }
+    with pytest.raises(SystemExit) as error:
+        run_benchmark.main(["--debug-payload"])
+    assert error.value.code == 2
 
 
 def test_summary_uses_all_questions_for_status_rates_and_normalizes_latency(capsys):
@@ -751,6 +786,109 @@ def test_verification_cache_reuses_fake_provider_outcome_and_keeps_analyst_priva
     assert result_file.read_bytes() == original_results
 
 
+def test_verify_debug_payload_isolated_and_filters_question_ids(
+    monkeypatch, tmp_path, capsys
+):
+    _, _, results_dir, cache_dir, result_file, _ = _saved_verification_fixture(
+        tmp_path,
+        monkeypatch,
+        [
+            {"id": "q001"},
+            {
+                "id": "q002",
+                "generated_code": "ANALYST_CODE_SENTINEL",
+                "assumptions": ["ANALYST_ASSUMPTION_SENTINEL"],
+                "figures": [{
+                    "label": "ANALYST_LABEL_SENTINEL",
+                    "value": 7733119,
+                    "unit": "ANALYST_UNIT_SENTINEL",
+                }],
+            },
+        ],
+    )
+    verifier_prompt = "Test verifier prompt " + ("V" * 100)
+    run_benchmark.DEFAULT_VERIFIER_PROMPT_FILE.write_text(
+        verifier_prompt, encoding="utf-8"
+    )
+
+    class CapturingFakeProvider(FakeProvider):
+        def __init__(self):
+            super().__init__()
+            self.messages_seen = []
+
+        def complete(self, messages, model):
+            completion = super().complete(messages, model)
+            self.messages_seen.append([dict(message) for message in messages])
+            return Completion(
+                text='{"kind":"unverifiable","reason":"Test-only outcome."}',
+                input_tokens=completion.input_tokens,
+                output_tokens=completion.output_tokens,
+            )
+
+    provider = CapturingFakeProvider()
+    monkeypatch.setattr(run_benchmark, "FakeProvider", lambda: provider)
+    analyst_prompt = run_benchmark.DEFAULT_ANALYST_PROMPT_FILE.read_text(encoding="utf-8")
+
+    output_path = run_benchmark._verify_results(
+        result_file.name,
+        verifier_model="fake-small",
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+        ids=["q002"],
+        debug_payload=True,
+        sleep=lambda _delay: None,
+    )
+
+    messages = provider.messages_seen[0]
+    contents = [message["content"] for message in messages]
+    serialized_messages = json.dumps(messages)
+    diagnostic_lines = [
+        line[len("[verify debug] "):]
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("[verify debug] ")
+    ]
+    report = json.loads(output_path.read_text(encoding="utf-8"))
+    verifier_prompt_present = any(
+        verifier_prompt in content for content in contents
+    )
+    analyst_prompt_present = any(analyst_prompt in content for content in contents)
+
+    assert len(provider.messages_seen) == 1
+    assert report["processed_question_count"] == 1
+    assert report["results"][0]["id"] == "q002"
+    assert verifier_prompt_present is True, "Verifier prompt missing from call."
+    assert analyst_prompt_present is False, "Analyst prompt appeared in verifier call."
+    assert "ANALYST_CODE_SENTINEL" not in serialized_messages
+    assert "ANALYST_ASSUMPTION_SENTINEL" not in serialized_messages
+    assert "ANALYST_LABEL_SENTINEL" not in serialized_messages
+    assert "ANALYST_UNIT_SENTINEL" not in serialized_messages
+    assert "7733119" not in serialized_messages
+    short_prompt = "Short test prompt"
+    short_prompt_hash = hashlib.sha256(short_prompt.encode("utf-8")).hexdigest()
+    short_preview = run_benchmark._debug_message_preview(
+        f"{short_prompt}\n\npayload",
+        {"verifier": (short_prompt, short_prompt_hash)},
+    )
+    assert short_prompt not in short_preview
+    assert "[verifier prompt redacted]" in short_preview
+    assert len(diagnostic_lines) == 1
+
+    diagnostic = json.loads(diagnostic_lines[0])
+    assert diagnostic["contains_verifier_prompt_hash"] is True
+    assert diagnostic["contains_analyst_prompt_hash"] is False
+    assert len(diagnostic["messages"]) == len(messages)
+    for message_debug, message in zip(
+        diagnostic["messages"], messages, strict=True
+    ):
+        content = message["content"]
+        assert message_debug["role"] == message["role"]
+        assert message_debug["character_count"] == len(content)
+        assert message_debug["sha256"] == hashlib.sha256(
+            content.encode("utf-8")
+        ).hexdigest()
+        assert message_debug["first_80"] == content[:80]
+
+
 def test_failed_sandbox_verification_is_not_cached_and_reruns_model(
     monkeypatch, tmp_path
 ):
@@ -1267,7 +1405,12 @@ def test_main_routes_verify_and_mutate_options(monkeypatch, tmp_path):
 
     assert results == [(
         "latest",
-        {"dry_run": True, "verifier_model": "fake-small"},
+        {
+            "dry_run": True,
+            "verifier_model": "fake-small",
+            "ids": None,
+            "debug_payload": False,
+        },
     )]
     assert mutations == [("run.json", {"verifier_model": "fake-small"})]
 
