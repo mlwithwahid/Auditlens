@@ -13,7 +13,7 @@ from pydantic import (
     model_validator,
 )
 
-VerificationStatus = Literal["VERIFIED", "MISMATCH", "UNVERIFIABLE"]
+VerificationStatus = Literal["VERIFIED", "MISMATCH", "UNVERIFIABLE", "NOT_RUN"]
 ClaimValue = int | float | str
 DEFAULT_RULES_FILE = Path(__file__).with_name("rules.yaml")
 

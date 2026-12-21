@@ -152,3 +152,8 @@
 - Changed: scripts/run_benchmark.py and tests/test_benchmark.py; fixed verifier prompt selection and added --ids/--debug-payload
 - Tests: pytest -q 263 passed (Docker); ruff check . passed
 - Left open: none; response cache keys include model/messages and verifier calls bypass it
+
+## 21-12-2026 - verifier infrastructure retries
+- Changed: verifier retry/status/cache handling, claim-level metrics, cost reporting, --retry-not-run merge, and focused tests
+- Tests: pytest -q 273 passed (Docker); ruff check . passed
+- Left open: none

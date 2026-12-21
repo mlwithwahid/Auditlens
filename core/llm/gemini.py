@@ -48,9 +48,14 @@ class GeminiProvider:
         self,
         api_key_loader: Callable[[], str | None] = _load_api_key,
         models_file: Path = DEFAULT_MODELS_FILE,
+        *,
+        max_retries: int = MAX_RETRIES,
     ) -> None:
+        if type(max_retries) is not int or max_retries < 0:
+            raise ValueError("max_retries must be a non-negative integer.")
         self.api_key_loader = api_key_loader
         self.models_file = Path(models_file)
+        self.max_retries = max_retries
 
     def complete(self, messages: list[dict[str, str]], model: str) -> Completion:
         api_key = self.api_key_loader()
@@ -69,7 +74,12 @@ class GeminiProvider:
             ),
         )
         try:
-            response = self._generate_content(client, contents, model)
+            response = self._generate_content(
+                client,
+                contents,
+                model,
+                max_retries=self.max_retries,
+            )
         finally:
             client.close()
 
@@ -129,32 +139,36 @@ class GeminiProvider:
         client: genai.Client,
         contents: list[dict[str, object]],
         model: str,
+        *,
+        max_retries: int = MAX_RETRIES,
     ) -> types.GenerateContentResponse:
-        for retry in range(MAX_RETRIES + 1):
+        for retry in range(max_retries + 1):
             try:
                 return client.models.generate_content(model=model, contents=contents)
             except errors.APIError as exc:
                 if exc.code == 429:
-                    if retry == MAX_RETRIES:
+                    if retry == max_retries:
                         raise GeminiRateLimitError(
-                            "Gemini rate limit (HTTP 429) persisted after 2 retries."
+                            "Gemini rate limit (HTTP 429) persisted after "
+                            f"{max_retries} retries."
                         ) from exc
                 elif exc.code == 504:
-                    if retry == MAX_RETRIES:
+                    if retry == max_retries:
                         raise GeminiTimeoutError(
                             "Gemini deadline exceeded (HTTP 504 DEADLINE_EXCEEDED) "
-                            "after 2 retries."
+                            f"after {max_retries} retries."
                         ) from exc
                 else:
                     raise
             except ConnectError:
-                if retry == MAX_RETRIES:
+                if retry == max_retries:
                     raise
             except (TimeoutError, TimeoutException) as exc:
-                if retry == MAX_RETRIES:
+                if retry == max_retries:
                     raise GeminiTimeoutError(
-                        "Gemini request timed out after 2 retries."
+                        f"Gemini request timed out after {max_retries} retries."
                     ) from exc
-            time.sleep(RETRY_BACKOFF_SECONDS * (retry + 1))
+            if retry < max_retries:
+                time.sleep(RETRY_BACKOFF_SECONDS * (retry + 1))
 
         raise RuntimeError("Gemini retry loop ended unexpectedly.")

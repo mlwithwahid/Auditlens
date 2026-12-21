@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import socket
 import tempfile
 import time
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ from core.llm import (
     default_model,
 )
 from core.llm.client import DEFAULT_CACHE_DIR, DEFAULT_MODELS_FILE, DEFAULT_SPEND_FILE
+from core.llm.gemini import GeminiProvider
 
 from .comparator import compare_values
 from .ledger import build_ledger_entries
@@ -41,6 +43,8 @@ DEFAULT_PROMPT_FILE = Path(__file__).with_name("prompts") / "verifier_system.txt
 MAX_INVALID_OUTPUT_RETRIES = 1
 MAX_EXECUTION_RETRIES = 1
 MAX_MODEL_CALLS = 3
+MAX_NETWORK_RETRIES = 2
+NETWORK_RETRY_BACKOFF_SECONDS = (2, 6)
 
 
 class VerifierOutputError(ValueError):
@@ -60,6 +64,36 @@ class VerifierOutputError(ValueError):
         self.input_tokens = input_tokens
         self.output_tokens = output_tokens
         self.raw_reply = raw_reply
+
+
+def is_transient_verifier_error(error: Exception) -> bool:
+    """Return whether a provider error is safe to retry as transient infrastructure."""
+    if isinstance(error, (ConnectionError, TimeoutError, socket.gaierror)):
+        return True
+
+    error_name = type(error).__name__
+    if error_name in {"GeminiRateLimitError", "GeminiTimeoutError"}:
+        return True
+
+    code = getattr(error, "code", None)
+    if isinstance(code, int) and (code == 429 or 500 <= code <= 599):
+        return True
+
+    response = getattr(error, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if isinstance(status_code, int) and (
+        status_code == 429 or 500 <= status_code <= 599
+    ):
+        return True
+
+    return type(error).__module__.startswith(("httpx", "httpx2")) and error_name in {
+        "ConnectError",
+        "ConnectTimeout",
+        "PoolTimeout",
+        "ReadTimeout",
+        "TimeoutException",
+        "WriteTimeout",
+    }
 
 
 def _schema_error(error: ValidationError) -> str:
@@ -160,6 +194,16 @@ class VerifierAgent:
             spend_file=spend_file,
             models_file=self.models_file,
         )
+        gemini_provider = (
+            provider
+            if isinstance(provider, GeminiProvider)
+            else self.client.provider_registry.get("gemini")
+            if provider is None
+            else None
+        )
+        if isinstance(gemini_provider, GeminiProvider):
+            gemini_provider.max_retries = 0
+        self.request_attempts = 0
 
     def _load_prompt(self) -> str:
         if not self.prompt_file.is_file():
@@ -200,12 +244,22 @@ class VerifierAgent:
         self,
         messages: list[dict[str, str]],
     ) -> tuple[VerifierReply, float, int, int]:
-        completion: Completion = self.client.chat(
-            messages,
-            self.verifier_model,
-            provider=self.provider,
-            use_cache=False,
-        )
+        for retry_index in range(MAX_NETWORK_RETRIES + 1):
+            self.request_attempts += 1
+            try:
+                completion: Completion = self.client.chat(
+                    messages,
+                    self.verifier_model,
+                    provider=self.provider,
+                    use_cache=False,
+                )
+                break
+            except Exception as error:
+                if not is_transient_verifier_error(error):
+                    raise
+                if retry_index == MAX_NETWORK_RETRIES:
+                    raise
+                time.sleep(NETWORK_RETRY_BACKOFF_SECONDS[retry_index])
         try:
             reply = parse_verifier_reply(completion.text)
         except VerifierOutputError as error:
@@ -470,7 +524,6 @@ def verify_detailed(
     rows: list[list[object]] | None = None
     failure_reason: str | None = None
     cacheable = False
-    verifier_attempts = 0
     invalid_retries = 0
     execution_retries = 0
     retry_error: str | None = None
@@ -493,7 +546,6 @@ def verify_detailed(
         )
 
         for call_number in range(1, MAX_MODEL_CALLS + 1):
-            verifier_attempts += 1
             messages = list(original_messages)
             if retry_error:
                 messages.append({"role": "user", "content": retry_error})
@@ -520,6 +572,23 @@ def verify_detailed(
                     _invalid_reply_reason(error),
                 )
                 failure_reason = comparison.results[0].reason
+                break
+            except Exception as error:
+                if not is_transient_verifier_error(error):
+                    raise
+                reason = (
+                    f"Verifier infrastructure error after {MAX_NETWORK_RETRIES} retries "
+                    f"({type(error).__name__}): {mask_text(str(error))[:200]}"
+                )
+                comparison = Comparison(results=[
+                    ComparisonResult(
+                        status="NOT_RUN",
+                        verifier_value=None,
+                        reason=reason,
+                    )
+                    for _ in figures
+                ])
+                failure_reason = reason
                 break
 
             if isinstance(reply, (UnverifiableReply, RefusalReply)):
@@ -580,7 +649,7 @@ def verify_detailed(
             verifier_model=verifier.verifier_model,
             verifier_cost_usd=total_cost,
             verifier_latency_s=latency_s,
-            verifier_attempts=verifier_attempts,
+            verifier_attempts=verifier.request_attempts,
         )
         return VerificationRun(
             ledger=ledger,
@@ -595,7 +664,7 @@ def verify_detailed(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             verifier_latency_s=latency_s,
-            verifier_attempts=verifier_attempts,
+            verifier_attempts=verifier.request_attempts,
             cacheable=cacheable,
         )
 

@@ -284,3 +284,18 @@
 - Added verifier cost: $0.00000000; added latency/question: 4.600s
 - Dangerous cells: wrong/VERIFIED=[]; correct/MISMATCH=[]
 - Text UNVERIFIABLE share: {'unverifiable': 0, 'total': 0, 'share': None}; multi-row UNVERIFIABLE share: {'unverifiable': 0, 'total': 0, 'share': None}
+
+## 21-12-2026 - Verifier benchmark summary (20261221T101516064699+0530.json)
+- Verifier model: gemini-3.5-flash-lite; confusion matrix: {'correct': {'VERIFIED': 0, 'MISMATCH': 0, 'UNVERIFIABLE': 0}, 'wrong': {'VERIFIED': 0, 'MISMATCH': 1, 'UNVERIFIABLE': 0}}
+- Catch rate on wrong answers: 1.0; false-alarm rate on correct answers: None; unverifiable rate: 0.0
+- Added verifier cost: $0.00097590; added latency/question: 13.803s
+- Dangerous cells: wrong/VERIFIED=[]; correct/MISMATCH=[]
+- Text UNVERIFIABLE share: {'unverifiable': 0, 'total': 0, 'share': None}; multi-row UNVERIFIABLE share: {'unverifiable': 0, 'total': 0, 'share': None}
+
+## 21-12-2026 - Verifier benchmark summary (20261221T101516064699+0530.json)
+- Verifier model: gemini-3.5-flash-lite; confusion matrix: {'correct': {'VERIFIED': 2, 'MISMATCH': 0, 'UNVERIFIABLE': 0}, 'wrong': {'VERIFIED': 0, 'MISMATCH': 2, 'UNVERIFIABLE': 1}}
+- Claims: 5; statuses: {'VERIFIED': 2, 'MISMATCH': 2, 'UNVERIFIABLE': 1, 'NOT_RUN': 0}; cached claims: 1
+- Catch rate on wrong answers: 0.6666666666666666; false-alarm rate on correct answers: 0.0; unverifiable rate: 0.2
+- Added verifier cost: $0.00393520; added latency/question: 4.478s
+- Dangerous cells: wrong/VERIFIED=[]; correct/MISMATCH=[]
+- Text UNVERIFIABLE share: {'unverifiable': 0, 'total': 0, 'share': None}; multi-row UNVERIFIABLE share: {'unverifiable': 0, 'total': 0, 'share': None}

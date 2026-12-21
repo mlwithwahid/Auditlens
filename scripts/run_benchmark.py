@@ -42,8 +42,6 @@ from core.llm.client import (
 from core.llm.fake import FakeProvider
 from core.llm.gemini import (
     GeminiProvider,
-    GeminiRateLimitError,
-    GeminiTimeoutError,
     MissingAPIKeyError,
 )
 from core.llm.types import Completion, Provider
@@ -51,6 +49,7 @@ from core.verify import DEFAULT_PROMPT_FILE as DEFAULT_VERIFIER_PROMPT_FILE
 from core.verify import (
     VerificationRun,
     cleaned_data_fingerprint,
+    is_transient_verifier_error,
     ledger_from_cached_outcome,
     verify_detailed,
 )
@@ -1450,6 +1449,194 @@ def _retry_provider_errors(
     return result_path
 
 
+def _verification_claim_id(question_id: str, index: int, label: str) -> str:
+    seed = f"{question_id}\0{index}\0{label}"
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()
+
+
+def _retry_not_run(
+    verification_file: str,
+    *,
+    results_directory: Path | None = None,
+    debug_payload: bool = False,
+) -> Path:
+    directory = results_directory or RESULTS_DIRECTORY
+    source_path = Path(verification_file)
+    if not source_path.is_file() and not source_path.is_absolute():
+        source_path = directory / source_path
+    if not source_path.is_file():
+        raise FileNotFoundError(f"Verification file not found: {source_path}")
+    try:
+        source_payload = json.loads(source_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid JSON in verification file {source_path}.") from error
+    if not isinstance(source_payload, dict) or not isinstance(
+        source_payload.get("results"), list
+    ):
+        raise ValueError(f"Verification file has no results list: {source_path}")
+
+    source_results_file = source_payload.get("source_results_file")
+    if not isinstance(source_results_file, str):
+        raise ValueError(f"Verification file has no source results reference: {source_path}")
+    benchmark_path, benchmark_payload, benchmark_records = _read_benchmark_results(
+        source_results_file,
+        source_path.parent,
+    )
+    benchmark_by_id = {str(record["id"]): record for record in benchmark_records}
+
+    retry_indices: dict[str, list[int]] = {}
+    retry_claim_ids: list[str] = []
+    for verification in source_payload["results"]:
+        if not isinstance(verification, dict) or not isinstance(
+            verification.get("id"), str
+        ):
+            raise ValueError(f"Invalid verification result in {source_path}.")
+        question_id = verification["id"]
+        ledger = verification.get("ledger")
+        benchmark = benchmark_by_id.get(question_id)
+        if not isinstance(ledger, list) or not isinstance(benchmark, dict):
+            raise ValueError(f"Missing ledger or source result for {question_id}.")
+        figures = benchmark.get("figures")
+        if not isinstance(figures, list) or len(figures) != len(ledger):
+            raise ValueError(f"Claim ledger does not align with source figures for {question_id}.")
+        for index, entry in enumerate(ledger):
+            if not isinstance(entry, dict):
+                raise ValueError(f"Invalid claim ledger entry for {question_id}.")
+            if entry.get("status") != "NOT_RUN":
+                continue
+            label = figures[index].get("label") if isinstance(figures[index], dict) else None
+            claim_id = entry.get("claim_id")
+            if (
+                not isinstance(label, str)
+                or not isinstance(claim_id, str)
+                or claim_id != _verification_claim_id(question_id, index, label)
+            ):
+                raise ValueError(f"Claim id does not match source figures for {question_id}.")
+            retry_indices.setdefault(question_id, []).append(index)
+            retry_claim_ids.append(claim_id)
+    if not retry_claim_ids:
+        raise ValueError(f"No NOT_RUN claims found in {source_path}.")
+
+    temporary_records = []
+    for question_id, indices in retry_indices.items():
+        record = dict(benchmark_by_id[question_id])
+        figures = record["figures"]
+        record["figures"] = [figures[index] for index in indices]
+        temporary_records.append(record)
+    temporary_payload = dict(benchmark_payload)
+    temporary_payload["results"] = temporary_records
+
+    with tempfile.TemporaryDirectory(prefix="auditlens-not-run-retry-") as temp_name:
+        temp_directory = Path(temp_name)
+        temp_results = temp_directory / "results"
+        temp_results.mkdir()
+        temporary_source = temp_results / benchmark_path.name
+        temporary_source.write_text(
+            json.dumps(temporary_payload, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        retry_path = _verify_results(
+            str(temporary_source),
+            results_directory=temp_results,
+            cache_directory=temp_directory / "cache",
+            summary_file=temp_directory / "summary.md",
+            debug_payload=debug_payload,
+        )
+        try:
+            retry_payload = json.loads(retry_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise ValueError(f"Could not read retried verification from {retry_path}.") from error
+        if not isinstance(retry_payload, dict) or not isinstance(
+            retry_payload.get("results"), list
+        ):
+            raise ValueError(f"Retried verification has no results list: {retry_path}")
+        retry_by_id = {
+            str(result["id"]): result
+            for result in retry_payload["results"]
+            if isinstance(result, dict) and isinstance(result.get("id"), str)
+        }
+
+    merged_results = []
+    for verification in source_payload["results"]:
+        if not isinstance(verification, dict):
+            raise ValueError(f"Invalid verification result in {source_path}.")
+        question_id = verification.get("id")
+        if not isinstance(question_id, str):
+            raise ValueError(f"Invalid question id in {source_path}.")
+        merged = dict(verification)
+        if question_id in retry_indices:
+            retried = retry_by_id.get(question_id)
+            original_ledger = verification.get("ledger")
+            retried_ledger = retried.get("ledger") if isinstance(retried, dict) else None
+            indices = retry_indices[question_id]
+            if (
+                not isinstance(original_ledger, list)
+                or not isinstance(retried_ledger, list)
+                or len(retried_ledger) != len(indices)
+            ):
+                raise ValueError(f"Retried claim ledger is incomplete for {question_id}.")
+            merged_ledger = list(original_ledger)
+            for index, new_entry in zip(indices, retried_ledger, strict=True):
+                if not isinstance(new_entry, dict):
+                    raise ValueError(f"Invalid retried claim for {question_id}.")
+                merged_ledger[index] = {
+                    **new_entry,
+                    "claim_id": original_ledger[index]["claim_id"],
+                }
+            merged["ledger"] = merged_ledger
+            merged["question_verification_status"] = question_status(merged_ledger)
+            old_cached = verification.get("cached_claim_ids")
+            old_cached_ids = (
+                {value for value in old_cached if isinstance(value, str)}
+                if isinstance(old_cached, list)
+                else (
+                    {
+                        entry["claim_id"]
+                        for entry in original_ledger
+                        if isinstance(entry, dict)
+                        and isinstance(entry.get("claim_id"), str)
+                    }
+                    if verification.get("cache_hit") is True
+                    else set()
+                )
+            )
+            retry_ids = {
+                original_ledger[index]["claim_id"]
+                for index in indices
+                if isinstance(original_ledger[index], dict)
+            }
+            cached_ids = sorted(old_cached_ids - retry_ids)
+            merged["cached_claim_ids"] = cached_ids
+            merged["cache_hit"] = len(cached_ids) == len(merged_ledger)
+            merged["added_cost_usd"] = float(
+                verification.get("added_cost_usd", 0.0)
+            ) + float(retried.get("added_cost_usd", 0.0))
+            merged["added_latency_s"] = float(
+                verification.get("added_latency_s", 0.0)
+            ) + float(retried.get("added_latency_s", 0.0))
+            merged["multirow"] = bool(
+                verification.get("multirow") or retried.get("multirow")
+            )
+        merged_results.append(merged)
+
+    merged_payload = dict(source_payload)
+    merged_payload.update({
+        "created_at": datetime.now().astimezone().isoformat(),
+        "retry_of": _safe_repository_reference(source_path),
+        "retry_claim_ids": retry_claim_ids,
+        "results": merged_results,
+        "metrics": verification_metrics(merged_results),
+    })
+    result_path = write_json_unique(
+        source_path.parent,
+        f"{source_path.stem}.retry-not-run",
+        ".json",
+        merged_payload,
+    )
+    print(f"Merged NOT_RUN retry saved to {result_path} (source: {source_path})")
+    return result_path
+
+
 def _run_benchmark_once(
     *,
     dataset: str = "all",
@@ -1940,15 +2127,6 @@ class _SpacedVerifierProvider:
         return completion
 
 
-def _is_verifier_network_error(error: Exception) -> bool:
-    if isinstance(error, (ConnectionError, TimeoutError, GeminiTimeoutError, GeminiRateLimitError)):
-        return True
-    if isinstance(error, APIError):
-        code = getattr(error, "code", None)
-        return isinstance(code, int) and (code == 429 or code >= 500)
-    return type(error).__module__.startswith(("httpx", "httpx2"))
-
-
 def _estimate_verifier_cost(
     question_count: int,
     model_config: Mapping[str, object],
@@ -1988,6 +2166,8 @@ def _verification_summary_markdown(
     return (
         f"\n## {date_text} - Verifier benchmark summary ({results_file})\n"
         f"- Verifier model: {verifier_model}; confusion matrix: {matrix}\n"
+        f"- Claims: {metrics['claim_count']}; statuses: {metrics['claim_status_counts']}; "
+        f"cached claims: {metrics['cached_claim_count']}\n"
         f"- Catch rate on wrong answers: {metrics['catch_rate_on_wrong']}; "
         f"false-alarm rate on correct answers: {metrics['false_alarm_rate_on_correct']}; "
         f"unverifiable rate: {metrics['unverifiable_rate']}\n"
@@ -2203,6 +2383,7 @@ def _verify_results(
             delegate = GeminiProvider(
                 api_key_loader=lambda: load_api_key("gemini"),
                 models_file=DEFAULT_MODELS_FILE,
+                max_retries=0,
             )
         debug_prompts = _load_debug_prompts() if debug_payload else None
         spaced_provider = _SpacedVerifierProvider(
@@ -2262,7 +2443,7 @@ def _verify_results(
                     )
                 ledger = outcome.ledger
                 if not simulated:
-                    added_cost = outcome.verifier_cost_usd
+                    added_cost = spaced_provider.cost_usd - provider_cost_before
                 if not dry_run and outcome.cacheable:
                     row_count = len(outcome.rows) if outcome.rows is not None else None
                     is_multirow = row_count is not None and row_count > 1
@@ -2294,10 +2475,10 @@ def _verify_results(
                     "multirow": bool(outcome.rows and len(outcome.rows) > 1),
                 }
             except Exception as error:
-                if not _is_verifier_network_error(error):
+                if not is_transient_verifier_error(error):
                     raise
                 reason = (
-                    f"Verifier network error ({type(error).__name__}): "
+                    f"Verifier infrastructure error ({type(error).__name__}): "
                     f"{mask_text(str(error))[:200]}"
                 )
                 ledger = ledger_from_cached_outcome(
@@ -2314,6 +2495,10 @@ def _verify_results(
                     verifier_latency_s=time.perf_counter() - started,
                     verifier_attempts=spaced_provider.call_count - provider_calls_before,
                 )
+                ledger = [
+                    entry.model_copy(update={"status": "NOT_RUN", "reason": reason})
+                    for entry in ledger
+                ]
                 if not simulated:
                     added_cost = spaced_provider.cost_usd - provider_cost_before
         added_latency = time.perf_counter() - started
@@ -2333,6 +2518,9 @@ def _verify_results(
             "ledger": ledger_payload,
             "question_verification_status": question_status(ledger_payload),
             "cache_hit": cache_hit,
+            "cached_claim_ids": (
+                [entry.claim_id for entry in ledger] if cache_hit else []
+            ),
             "cache_key": cache_key_metadata(
                 dataset=str(record.get("dataset")),
                 variant=str(record.get("variant")),
@@ -2381,6 +2569,12 @@ def _verify_results(
         f"Verification saved to {output_path}. "
         f"Question-level confusion: {metrics['confusion_matrix']}"
     )
+    print(
+        f"Claims: {metrics['claim_count']}; statuses: {metrics['claim_status_counts']}; "
+        f"cached claims: {metrics['cached_claim_count']}; "
+        f"model-call claims: {metrics['model_call_claim_count']}"
+    )
+    print(f"NOT_RUN claim ids: {metrics['not_run_claim_ids']}")
     print(
         f"Catch rate (wrong): {metrics['catch_rate_on_wrong']}; "
         f"false-alarm rate (correct): {metrics['false_alarm_rate_on_correct']}; "
@@ -2623,6 +2817,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--retry-provider-errors",
         metavar="RESULTS_FILE",
     )
+    report_options.add_argument(
+        "--retry-not-run",
+        metavar="VERIFICATION_FILE",
+    )
     report_options.add_argument("--verify", metavar="RESULTS_FILE_OR_LATEST")
     report_options.add_argument("--mutate", metavar="RESULTS_FILE_OR_LATEST")
     parser.add_argument("--limit", type=_parse_limit)
@@ -2659,8 +2857,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.debug_payload and not args.verify:
-        parser.error("--debug-payload can only be used with --verify.")
+    if args.debug_payload and not (args.verify or args.retry_not_run):
+        parser.error("--debug-payload can only be used with --verify or --retry-not-run.")
     if args.verify:
         try:
             _verify_results(
@@ -2702,6 +2900,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         except BenchmarkRunAbort as error:
             print(str(error), file=sys.stderr)
             return 3
+        return 0
+    if args.retry_not_run:
+        try:
+            _retry_not_run(
+                args.retry_not_run,
+                debug_payload=args.debug_payload,
+            )
+        except (ValueError, FileNotFoundError, OSError, SpendLimitError) as error:
+            print(f"NOT_RUN retry failed: {error}", file=sys.stderr)
+            return 1
+        except BenchmarkPreflightError as error:
+            print(str(error), file=sys.stderr)
+            return 2
         return 0
     if args.failures:
         try:

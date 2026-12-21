@@ -1,5 +1,6 @@
 import hashlib
 import json
+import socket
 
 import pytest
 import yaml
@@ -27,7 +28,11 @@ from core.verify import (
     validate_sql,
     verify,
 )
-from core.verify.agent import VerifierOutputError, _invalid_reply_reason
+from core.verify.agent import (
+    VerifierOutputError,
+    _invalid_reply_reason,
+    is_transient_verifier_error,
+)
 
 
 @pytest.fixture
@@ -88,6 +93,23 @@ def test_parser_rejects_multiple_json_objects():
         parse_verifier_reply(
             '{"kind":"sql","sql":"SELECT 1"} {"kind":"sql","sql":"SELECT 2"}'
         )
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected"),
+    [(429, True), (500, True), (599, True), (400, False)],
+)
+def test_transient_http_status_classification(status_code, expected):
+    class ProviderHTTPError(Exception):
+        def __init__(self, code):
+            super().__init__(f"HTTP {code}")
+            self.code = code
+
+    assert is_transient_verifier_error(ProviderHTTPError(status_code)) is expected
+
+
+def test_transient_dns_resolution_error_is_retryable():
+    assert is_transient_verifier_error(socket.gaierror(11001, "getaddrinfo failed"))
 
 
 def test_parser_explains_type_instead_of_kind():
@@ -508,6 +530,58 @@ def test_verify_records_a_mismatch_without_changing_comparator(tmp_path, monkeyp
 
     assert entries[0].status == "MISMATCH"
     assert entries[0].verifier_value == 3
+
+
+def test_verify_retries_transient_provider_failures_then_succeeds(
+    tmp_path, monkeypatch
+):
+    class FlakyProvider(ScriptedFakeProvider):
+        def __init__(self):
+            super().__init__(['{"kind":"sql","sql":"SELECT COUNT(*) FROM data"}'])
+            self.failures_left = 2
+
+        def complete(self, messages, model):
+            if self.failures_left:
+                self.failures_left -= 1
+                self.call_count += 1
+                raise ConnectionError("temporary DNS failure")
+            return super().complete(messages, model)
+
+    provider = FlakyProvider()
+    delays = []
+    monkeypatch.setattr("core.verify.agent.time.sleep", delays.append)
+    monkeypatch.setattr("core.verify.agent.run_sql", _successful_sql_run)
+
+    entries = verify(**_verifier_inputs(tmp_path, provider))
+
+    assert entries[0].status == "VERIFIED"
+    assert entries[0].verifier_attempts == 3
+    assert provider.call_count == 3
+    assert delays == [2, 6]
+
+
+def test_exhausted_transient_failures_are_not_run_and_never_cached(
+    tmp_path, monkeypatch
+):
+    class AlwaysFailingProvider(FakeProvider):
+        def complete(self, messages, model):
+            del messages, model
+            self.call_count += 1
+            raise ConnectionError("temporary DNS failure")
+
+    provider = AlwaysFailingProvider()
+    monkeypatch.setattr("core.verify.agent.time.sleep", lambda _delay: None)
+    inputs = _verifier_inputs(tmp_path, provider)
+
+    first = verify(**inputs)
+    second = verify(**inputs)
+
+    assert first[0].status == "NOT_RUN"
+    assert "after 2 retries" in first[0].reason
+    assert first[0].verifier_attempts == 3
+    assert second[0].status == "NOT_RUN"
+    assert provider.call_count == 6
+    assert not list((tmp_path / "cache").glob("*.json"))
 
 
 @pytest.mark.parametrize(

@@ -16,6 +16,7 @@ from core.verify import LedgerEntry, ledger_from_cached_outcome
 CACHE_SCHEMA_VERSION = 1
 VERIFICATION_CACHE_DIRECTORY = Path("data/cache/verifier")
 VERIFICATION_STATUSES = ("VERIFIED", "MISMATCH", "UNVERIFIABLE")
+CLAIM_STATUSES = (*VERIFICATION_STATUSES, "NOT_RUN")
 
 
 def _mask_json_text(value: Any) -> Any:
@@ -115,6 +116,13 @@ def cache_path(cache_directory: Path, metadata: Mapping[str, object]) -> Path:
     return cache_directory / f"{cache_key(metadata)}.json"
 
 
+def _is_infrastructure_failure(reason: object) -> bool:
+    return isinstance(reason, str) and reason.casefold().startswith((
+        "verifier network error",
+        "verifier infrastructure error",
+    ))
+
+
 def write_verifier_cache(
     cache_directory: Path,
     metadata: Mapping[str, object],
@@ -133,6 +141,8 @@ def write_verifier_cache(
     verifier_latency_s: float,
     verifier_attempts: int = 0,
 ) -> Path:
+    if _is_infrastructure_failure(failure_reason):
+        raise ValueError("Verifier infrastructure failures must not be cached.")
     key = cache_key(metadata)
     path = cache_directory / f"{key}.json"
     multirow = row_count is not None and row_count > 1
@@ -177,6 +187,8 @@ def read_verifier_cache(
         CACHE_SCHEMA_VERSION
     ):
         raise ValueError(f"Invalid verifier cache record: {path}.")
+    if _is_infrastructure_failure(payload.get("failure_reason")):
+        raise ValueError(f"Verifier infrastructure failure found in cache: {path}.")
     metadata = payload.get("key")
     if not isinstance(metadata, dict) or payload.get("cache_key") != cache_key(metadata):
         raise ValueError(f"Verifier cache key does not match its contents: {path}.")
@@ -299,6 +311,8 @@ def ledger_from_cache(
 
 def question_status(ledger: Sequence[Mapping[str, object]]) -> str:
     statuses = [entry.get("status") for entry in ledger]
+    if "NOT_RUN" in statuses:
+        return "NOT_RUN"
     if not statuses or any(status not in VERIFICATION_STATUSES for status in statuses):
         return "UNVERIFIABLE"
     if "MISMATCH" in statuses:
@@ -365,6 +379,10 @@ def verification_metrics(
     multirow_total = multirow_unverifiable = 0
     added_cost = 0.0
     added_latency = 0.0
+    claim_status_counts = {status: 0 for status in CLAIM_STATUSES}
+    not_run_claim_ids: list[str] = []
+    cached_claim_count = 0
+    model_call_claim_count = 0
     for question in questions:
         question_id = question.get("id")
         if not isinstance(question_id, str):
@@ -375,9 +393,48 @@ def verification_metrics(
         entries = [entry for entry in ledger if isinstance(entry, dict)]
         if not entries:
             continue
+        cached_claim_ids = question.get("cached_claim_ids")
+        if isinstance(cached_claim_ids, list):
+            cached_ids = {
+                claim_id
+                for claim_id in cached_claim_ids
+                if isinstance(claim_id, str)
+            }
+        elif question.get("cache_hit") is True:
+            cached_ids = {
+                claim_id
+                for entry in entries
+                if isinstance((claim_id := entry.get("claim_id")), str)
+            }
+        else:
+            cached_ids = set()
+        cached_claim_count += sum(
+            isinstance(entry.get("claim_id"), str)
+            and entry.get("claim_id") in cached_ids
+            for entry in entries
+        )
+        for entry in entries:
+            status_value = entry.get("status")
+            if isinstance(status_value, str) and status_value in claim_status_counts:
+                claim_status_counts[status_value] += 1
+            if status_value == "NOT_RUN":
+                claim_id = entry.get("claim_id")
+                if isinstance(claim_id, str):
+                    not_run_claim_ids.append(claim_id)
+            claim_id = entry.get("claim_id")
+            attempts = entry.get("verifier_attempts")
+            if (
+                isinstance(claim_id, str)
+                and claim_id not in cached_ids
+                and isinstance(attempts, int)
+                and not isinstance(attempts, bool)
+                and attempts > 0
+            ):
+                model_call_claim_count += 1
         status = question_status(entries)
         correctness = "correct" if question.get("analyst_status") == "correct" else "wrong"
-        matrix[correctness][status] += 1
+        if status != "NOT_RUN":
+            matrix[correctness][status] += 1
         if correctness == "wrong" and status == "VERIFIED":
             dangerous_verified.append(question_id)
         if correctness == "correct" and status == "MISMATCH":
@@ -413,6 +470,11 @@ def verification_metrics(
     total_unverifiable = matrix["correct"]["UNVERIFIABLE"] + matrix["wrong"]["UNVERIFIABLE"]
     return {
         "confusion_matrix": matrix,
+        "claim_count": sum(claim_status_counts.values()),
+        "claim_status_counts": claim_status_counts,
+        "not_run_claim_ids": not_run_claim_ids,
+        "cached_claim_count": cached_claim_count,
+        "model_call_claim_count": model_call_claim_count,
         "catch_rate_on_wrong": caught_wrong / wrong_total if wrong_total else None,
         "false_alarm_rate_on_correct": (
             false_alarm_correct / correct_total if correct_total else None

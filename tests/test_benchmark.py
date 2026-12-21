@@ -208,6 +208,11 @@ def test_cli_accepts_all_requested_options():
         "older-run.json",
     ])
     assert retry_args.retry_provider_errors == "older-run.json"
+    retry_not_run_args = run_benchmark.build_parser().parse_args([
+        "--retry-not-run",
+        "older.verification.json",
+    ])
+    assert retry_not_run_args.retry_not_run == "older.verification.json"
     verify_args = run_benchmark.build_parser().parse_args([
         "--verify",
         "latest",
@@ -1101,7 +1106,7 @@ def test_multirow_results_are_counted_but_dataset_rows_are_not_cached(
     assert metrics["text_unverifiable"]["share"] == 1.0
 
 
-def test_verifier_network_error_becomes_unverifiable_with_reason(
+def test_verifier_network_error_becomes_not_run_with_reason(
     monkeypatch, tmp_path
 ):
     _, _, results_dir, cache_dir, result_file, _ = _saved_verification_fixture(
@@ -1120,9 +1125,196 @@ def test_verifier_network_error_becomes_unverifiable_with_reason(
     )
     claim = json.loads(output_path.read_text(encoding="utf-8"))["results"][0]["ledger"][0]
 
-    assert claim["status"] == "UNVERIFIABLE"
-    assert "Verifier network error" in claim["reason"]
+    assert claim["status"] == "NOT_RUN"
+    assert "Verifier infrastructure error" in claim["reason"]
     assert not list(cache_dir.glob("*.json"))
+
+
+def test_verifier_cache_rejects_infrastructure_failures(monkeypatch, tmp_path):
+    _, dataset_file, _, cache_dir, _, records = _saved_verification_fixture(
+        tmp_path, monkeypatch, [{}]
+    )
+
+    with pytest.raises(ValueError, match="must not be cached"):
+        _write_cached_sql_result(
+            dataset_file,
+            cache_dir,
+            records[0],
+            failure_reason="Verifier infrastructure error after 2 retries (ConnectError).",
+        )
+
+    assert not list(cache_dir.glob("*.json"))
+
+
+def test_not_run_claims_are_excluded_from_metrics_and_cost_sums():
+    questions = [
+        {
+            "id": "q-cost",
+            "analyst_status": "wrong_number",
+            "cache_hit": False,
+            "added_cost_usd": 0.125,
+            "ledger": [
+                {
+                    "claim_id": "claim-mismatch",
+                    "status": "MISMATCH",
+                    "verifier_attempts": 2,
+                },
+                {
+                    "claim_id": "claim-verified",
+                    "status": "VERIFIED",
+                    "verifier_attempts": 2,
+                },
+            ],
+        },
+        {
+            "id": "q-not-run",
+            "analyst_status": "correct",
+            "cache_hit": False,
+            "added_cost_usd": 0,
+            "ledger": [{
+                "claim_id": "claim-not-run",
+                "status": "NOT_RUN",
+                "verifier_attempts": 3,
+            }],
+        },
+        {
+            "id": "q-cost-2",
+            "analyst_status": "correct",
+            "cache_hit": False,
+            "added_cost_usd": 0.375,
+            "ledger": [{
+                "claim_id": "claim-unverifiable",
+                "status": "UNVERIFIABLE",
+                "verifier_attempts": 1,
+            }],
+        },
+        {
+            "id": "q-cached",
+            "analyst_status": "correct",
+            "cache_hit": True,
+            "cached_claim_ids": ["claim-cached"],
+            "added_cost_usd": 0,
+            "ledger": [{
+                "claim_id": "claim-cached",
+                "status": "VERIFIED",
+                "verifier_attempts": 1,
+            }],
+        },
+    ]
+
+    metrics = run_benchmark.verification_metrics(questions)
+
+    assert metrics["claim_count"] == 5
+    assert metrics["claim_status_counts"] == {
+        "VERIFIED": 2,
+        "MISMATCH": 1,
+        "UNVERIFIABLE": 1,
+        "NOT_RUN": 1,
+    }
+    assert metrics["not_run_claim_ids"] == ["claim-not-run"]
+    assert metrics["confusion_matrix"]["correct"] == {
+        "VERIFIED": 1,
+        "MISMATCH": 0,
+        "UNVERIFIABLE": 1,
+    }
+    assert metrics["confusion_matrix"]["wrong"]["MISMATCH"] == 1
+    assert metrics["catch_rate_on_wrong"] == 1.0
+    assert metrics["unverifiable_rate"] == pytest.approx(1 / 3)
+    assert metrics["added_cost_usd"] == 0.5
+    assert metrics["cached_claim_count"] == 1
+    assert metrics["model_call_claim_count"] == 4
+
+
+def test_retry_not_run_merges_only_not_run_claims(monkeypatch, tmp_path):
+    _, _, results_dir, _, result_file, records = _saved_verification_fixture(
+        tmp_path,
+        monkeypatch,
+        [{
+            "figures": [
+                {"label": "first", "value": 10, "unit": "count"},
+                {"label": "second", "value": 20, "unit": "count"},
+            ],
+        }],
+    )
+    source_verification = results_dir / "run.verification.json"
+    def claim_id(index, label):
+        return hashlib.sha256(f"q001\0{index}\0{label}".encode()).hexdigest()
+
+    ledger = [
+        {
+            "claim_id": claim_id(0, "first"),
+            "label": "first",
+            "status": "NOT_RUN",
+            "verifier_attempts": 3,
+            "verifier_cost_usd": 0.0,
+        },
+        {
+            "claim_id": claim_id(1, "second"),
+            "label": "second",
+            "status": "VERIFIED",
+            "verifier_attempts": 1,
+            "verifier_cost_usd": 0.001,
+        },
+    ]
+    source_verification.write_text(json.dumps({
+        "source_results_file": result_file.name,
+        "results": [{
+            "id": "q001",
+            "analyst_status": "correct",
+            "figures": records[0]["figures"],
+            "ledger": ledger,
+            "cache_hit": False,
+            "cached_claim_ids": [],
+            "added_cost_usd": 0.0,
+            "added_latency_s": 0.0,
+        }],
+    }), encoding="utf-8")
+    original_bytes = source_verification.read_bytes()
+    retry_calls = []
+
+    def fake_verify(results_file, **options):
+        temporary_source = Path(results_file)
+        input_payload = json.loads(temporary_source.read_text(encoding="utf-8"))
+        retry_calls.extend(input_payload["results"][0]["figures"])
+        output_path = options["results_directory"] / "retried.verification.json"
+        output_path.write_text(json.dumps({
+            "results": [{
+                "id": "q001",
+                "ledger": [{
+                    "claim_id": "temporary-id",
+                    "label": "first",
+                    "status": "MISMATCH",
+                    "verifier_attempts": 1,
+                    "verifier_cost_usd": 0.002,
+                }],
+                "added_cost_usd": 0.002,
+                "added_latency_s": 1.5,
+                "multirow": False,
+            }],
+        }), encoding="utf-8")
+        return output_path
+
+    monkeypatch.setattr(run_benchmark, "_verify_results", fake_verify)
+
+    merged_path = run_benchmark._retry_not_run(
+        source_verification.name,
+        results_directory=results_dir,
+    )
+    merged = json.loads(merged_path.read_text(encoding="utf-8"))
+    merged_result = merged["results"][0]
+
+    assert retry_calls == [records[0]["figures"][0]]
+    assert [entry["status"] for entry in merged_result["ledger"]] == [
+        "MISMATCH",
+        "VERIFIED",
+    ]
+    assert merged_result["ledger"][0]["claim_id"] == ledger[0]["claim_id"]
+    assert merged_result["added_cost_usd"] == 0.002
+    assert merged["retry_of"] == run_benchmark._safe_repository_reference(
+        source_verification
+    )
+    assert merged["retry_claim_ids"] == [ledger[0]["claim_id"]]
+    assert source_verification.read_bytes() == original_bytes
 
 
 def test_mutation_uses_cached_sql_and_catches_off_by_one_without_dataset_access(
@@ -1284,25 +1476,29 @@ def test_verification_uses_shared_api_key_loader(monkeypatch, tmp_path, capsys):
             assert provider_loaders[0]() == secret_value
             return FakeProvider().complete(messages, model)
 
-    def gemini_provider(*, api_key_loader, models_file):
+    def gemini_provider(*, api_key_loader, models_file, max_retries):
         del models_file
+        assert max_retries == 0
         provider_loaders.append(api_key_loader)
         return LoaderCheckingProvider()
 
     monkeypatch.setattr(run_benchmark, "load_api_key", shared_loader)
     monkeypatch.setattr(run_benchmark, "GeminiProvider", gemini_provider)
 
-    run_benchmark._verify_results(
+    output_path = run_benchmark._verify_results(
         result_file.name,
         verifier_model="gemini-3.5-flash-lite",
         results_directory=results_dir,
         cache_directory=cache_dir,
         sleep=lambda _delay: None,
     )
+    report = json.loads(output_path.read_text(encoding="utf-8"))
 
     assert loaded_providers
     assert set(loaded_providers) == {"gemini"}
     assert provider_loaders
+    assert report["metrics"]["added_cost_usd"] > 0
+    assert report["metrics"]["model_call_claim_count"] == 1
     assert secret_value not in capsys.readouterr().out
 
 
