@@ -11,7 +11,7 @@ from core.agents import ClarifyingQuestionResponse, Figure, RefusalResponse
 from core.llm.fake import FakeProvider
 from core.llm.gemini import GeminiRateLimitError, GeminiTimeoutError, MissingAPIKeyError
 from core.llm.types import Completion
-from core.verify import cleaned_data_fingerprint
+from core.verify import SQLRunOutcome, cleaned_data_fingerprint
 from eval.ground_truth import GROUND_TRUTH, GROUND_TRUTH_HR
 from scripts import run_benchmark
 from scripts.benchmark_verification import (
@@ -692,7 +692,12 @@ def test_verification_cache_reuses_fake_provider_outcome_and_keeps_analyst_priva
 
     def complete(messages, model):
         fake.messages_seen.append(messages)
-        return FakeProvider.complete(fake, messages, model)
+        completion = FakeProvider.complete(fake, messages, model)
+        return Completion(
+            text='{"kind":"unverifiable","reason":"Test-only explicit outcome."}',
+            input_tokens=completion.input_tokens,
+            output_tokens=completion.output_tokens,
+        )
 
     fake.complete = complete
     monkeypatch.setattr(run_benchmark, "FakeProvider", lambda: fake)
@@ -710,10 +715,13 @@ def test_verification_cache_reuses_fake_provider_outcome_and_keeps_analyst_priva
 
     assert first_calls > 0
     assert verification["results"][0]["ledger"][0]["status"] == "UNVERIFIABLE"
+    assert verification["results"][0]["ledger"][0]["verifier_attempts"] == 1
     assert cache_payload["key"]["cleaned_data_sha256"]
     assert cache_payload["source_sha256"]
     assert cache_payload["input_tokens"] > 0
     assert cache_payload["output_tokens"] > 0
+    assert cache_payload["cacheable"] is True
+    assert cache_payload["verifier_attempts"] == 1
     assert cache_payload["key"]["verifier_model"] == "fake-small"
     assert cache_payload["verifier_model"] == "fake-small"
     assert cache_payload["verifier_latency_s"] >= 0
@@ -736,10 +744,57 @@ def test_verification_cache_reuses_fake_provider_outcome_and_keeps_analyst_priva
 
     assert fake.calls == first_calls
     assert rerun["results"][0]["cache_hit"]
+    assert rerun["results"][0]["ledger"][0]["verifier_attempts"] == 1
     assert rerun["metrics"]["added_cost_usd"] == 0
     assert rerun_path != output_path
     assert output_path.exists()
     assert result_file.read_bytes() == original_results
+
+
+def test_failed_sandbox_verification_is_not_cached_and_reruns_model(
+    monkeypatch, tmp_path
+):
+    _, _, results_dir, cache_dir, result_file, _ = _saved_verification_fixture(
+        tmp_path, monkeypatch, [{}]
+    )
+    provider = FakeProvider()
+
+    def valid_sql_reply(messages, model):
+        completion = FakeProvider.complete(provider, messages, model)
+        return Completion(
+            text='{"kind":"sql","sql":"SELECT COUNT(*) FROM data"}',
+            input_tokens=completion.input_tokens,
+            output_tokens=completion.output_tokens,
+        )
+
+    provider.complete = valid_sql_reply
+    monkeypatch.setattr(run_benchmark, "FakeProvider", lambda: provider)
+    monkeypatch.setattr(
+        "core.verify.agent.run_sql",
+        lambda *_args: SQLRunOutcome(execution_error="sandbox timed out"),
+    )
+
+    first_path = run_benchmark._verify_results(
+        result_file.name,
+        verifier_model="fake-small",
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+    )
+    first_claim = json.loads(first_path.read_text(encoding="utf-8"))["results"][0]["ledger"][0]
+
+    second_path = run_benchmark._verify_results(
+        result_file.name,
+        verifier_model="fake-small",
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+    )
+    second_claim = json.loads(second_path.read_text(encoding="utf-8"))["results"][0]["ledger"][0]
+
+    assert first_claim["status"] == "UNVERIFIABLE"
+    assert first_claim["verifier_attempts"] == 2
+    assert second_claim["verifier_attempts"] == 2
+    assert provider.calls == 4
+    assert not list(cache_dir.glob("*.json"))
 
 
 def test_verify_skips_legacy_and_no_figure_records_with_counts(

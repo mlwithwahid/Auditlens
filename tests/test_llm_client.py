@@ -125,6 +125,17 @@ def test_cached_calls_do_not_increase_spend(tmp_path):
     assert json.loads(spend_file.read_text(encoding="utf-8"))["total_usd"] == spend_after_call
 
 
+def test_call_without_response_cache_always_reaches_provider(tmp_path):
+    provider = FixedProvider()
+    client = LLMClient(cache_dir=tmp_path / "cache", spend_file=tmp_path / "spend.json")
+
+    client.chat(MESSAGES, "fake-small", provider=provider, use_cache=False)
+    client.chat(MESSAGES, "fake-small", provider=provider, use_cache=False)
+
+    assert provider.calls == 2
+    assert not list((tmp_path / "cache").glob("*.json"))
+
+
 def test_unknown_model_has_clear_error(tmp_path):
     provider = FakeProvider()
 

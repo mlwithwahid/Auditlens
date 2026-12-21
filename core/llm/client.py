@@ -145,13 +145,15 @@ class LLMClient:
         messages: list[dict[str, str]],
         model: str,
         provider: Provider | None = None,
+        *,
+        use_cache: bool = True,
     ) -> Completion:
         models = _load_models(self.models_file)
         if model not in models:
             raise UnknownModelError(f"Unknown model: {model}")
 
         cache_path = self.cache_dir / f"{_cache_key(model, messages)}.json"
-        if cache_path.exists():
+        if use_cache and cache_path.exists():
             payload = json.loads(cache_path.read_text(encoding="utf-8"))
             completion = Completion(**payload, cost_usd=0.0)
             logger.info(
@@ -187,12 +189,13 @@ class LLMClient:
             cost_usd=cost,
         )
 
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_json(cache_path, {
-            "text": completion.text,
-            "input_tokens": completion.input_tokens,
-            "output_tokens": completion.output_tokens,
-        })
+        if use_cache:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_json(cache_path, {
+                "text": completion.text,
+                "input_tokens": completion.input_tokens,
+                "output_tokens": completion.output_tokens,
+            })
 
         total = self._read_spend() + cost
         self._write_spend(total)

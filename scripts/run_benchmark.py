@@ -1849,12 +1849,14 @@ class _SpacedVerifierProvider:
         self.input_tokens = 0
         self.output_tokens = 0
         self.cost_usd = 0.0
+        self.call_count = 0
 
     def complete(self, messages: list[dict[str, str]], model: str) -> Completion:
         if self.last_call_finished is not None and self.delay_s:
             elapsed = time.perf_counter() - self.last_call_finished
             if elapsed < self.delay_s:
                 self.sleep(self.delay_s - elapsed)
+        self.call_count += 1
         try:
             completion = self.delegate.complete(messages, model)
         finally:
@@ -2055,7 +2057,10 @@ def _verify_results(
         cached: dict[str, object] | None = None
         if target_cache.is_file():
             candidate = read_verifier_cache(target_cache, metadata)
-            if candidate.get("source_sha256") == source_hash:
+            if (
+                candidate.get("source_sha256") == source_hash
+                and candidate.get("cacheable") is True
+            ):
                 cached = candidate
         if cached is None:
             missing_keys.add(str(metadata["question_id"]))
@@ -2145,6 +2150,7 @@ def _verify_results(
         cache_hit = isinstance(cached, dict)
         cached_outcome: dict[str, object] | None = None
         provider_cost_before = spaced_provider.cost_usd if spaced_provider else 0.0
+        provider_calls_before = spaced_provider.call_count if spaced_provider else 0
         if cache_hit:
             cached_outcome = cached
             ledger = ledger_from_cache(cached, record, figures=figures)
@@ -2174,7 +2180,7 @@ def _verify_results(
                 ledger = outcome.ledger
                 if not simulated:
                     added_cost = outcome.verifier_cost_usd
-                if not dry_run:
+                if not dry_run and outcome.cacheable:
                     row_count = len(outcome.rows) if outcome.rows is not None else None
                     is_multirow = row_count is not None and row_count > 1
                     write_verifier_cache(
@@ -2198,6 +2204,7 @@ def _verify_results(
                         input_tokens=outcome.input_tokens,
                         output_tokens=outcome.output_tokens,
                         verifier_latency_s=outcome.verifier_latency_s,
+                        verifier_attempts=outcome.verifier_attempts,
                     )
                 cached_outcome = {
                     "rows": outcome.rows,
@@ -2222,6 +2229,7 @@ def _verify_results(
                     verifier_model=selected_model,
                     verifier_cost_usd=spaced_provider.cost_usd - provider_cost_before,
                     verifier_latency_s=time.perf_counter() - started,
+                    verifier_attempts=spaced_provider.call_count - provider_calls_before,
                 )
                 if not simulated:
                     added_cost = spaced_provider.cost_usd - provider_cost_before
@@ -2441,6 +2449,12 @@ def _mutate_results(
                 verifier_model=str(metadata.get("verifier_model")),
                 verifier_cost_usd=cost,
                 verifier_latency_s=latency,
+                verifier_attempts=(
+                    cached.get("verifier_attempts", 0)
+                    if isinstance(cached.get("verifier_attempts", 0), int)
+                    and not isinstance(cached.get("verifier_attempts", 0), bool)
+                    else 0
+                ),
             )
             mutations.append({
                 "question_id": question_id,

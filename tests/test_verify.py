@@ -21,11 +21,13 @@ from core.verify import (
     cleaning_flags_for_columns_used,
     compare_values,
     load_rules,
+    parse_verifier_reply,
     pre_execution_gate,
     run_sql,
     validate_sql,
     verify,
 )
+from core.verify.agent import VerifierOutputError, _invalid_reply_reason
 
 
 @pytest.fixture
@@ -65,6 +67,60 @@ def test_rules_reject_removed_single_figure_key():
 
     with pytest.raises(ValidationError, match="Remove the single_figure_questions_only line"):
         Rules.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '```json\n{"kind":"sql","sql":"SELECT 1"}\n```',
+        'Verifier result: {"kind":"sql","sql":"SELECT 1"}; complete.',
+    ],
+)
+def test_parser_extracts_one_json_object(text):
+    reply = parse_verifier_reply(text)
+
+    assert reply.kind == "sql"
+    assert reply.sql == "SELECT 1"
+
+
+def test_parser_rejects_multiple_json_objects():
+    with pytest.raises(VerifierOutputError, match="multiple JSON objects"):
+        parse_verifier_reply(
+            '{"kind":"sql","sql":"SELECT 1"} {"kind":"sql","sql":"SELECT 2"}'
+        )
+
+
+def test_parser_explains_type_instead_of_kind():
+    with pytest.raises(VerifierOutputError, match="used 'type'; expected 'kind'"):
+        parse_verifier_reply('{"type":"sql","sql":"SELECT 1"}')
+
+
+def test_parser_rejects_non_object_json():
+    with pytest.raises(VerifierOutputError, match="did not contain a JSON object"):
+        parse_verifier_reply("42")
+
+
+def test_parser_rejects_multiple_objects_wrapped_in_array():
+    with pytest.raises(VerifierOutputError, match="multiple JSON objects"):
+        parse_verifier_reply(
+            '[{"kind":"sql","sql":"SELECT 1"},{"kind":"sql","sql":"SELECT 2"}]'
+        )
+
+
+def test_parser_rejects_json_array_around_one_object():
+    with pytest.raises(VerifierOutputError, match="not an object"):
+        parse_verifier_reply('[{"kind":"sql","sql":"SELECT 1"}]')
+
+
+def test_invalid_reply_reason_stores_exactly_300_masked_characters():
+    raw_reply = "x" * 301
+    reason = _invalid_reply_reason(
+        VerifierOutputError("parse error", raw_reply=raw_reply)
+    )
+    raw_head = reason.split("PII-masked raw reply head (first 300 characters): ", 1)[1]
+
+    assert raw_head == raw_reply[:300]
+    assert len(raw_head) == 300
 
 
 @pytest.mark.parametrize("obsolete_key", ["counts", "text_compare"])
@@ -432,6 +488,7 @@ def test_verify_records_a_correct_match_and_verifier_metadata(tmp_path, monkeypa
     assert entries[0].verifier_value == 2
     assert entries[0].verifier_sql == "SELECT COUNT(*) FROM data"
     assert entries[0].verifier_model == "fake-small"
+    assert entries[0].verifier_attempts == 1
     assert entries[0].verifier_cost_usd > 0
     assert entries[0].cleaning_version == CLEANING_VERSION
     assert entries[0].analyst_code_hash == hashlib.sha256(
@@ -487,22 +544,41 @@ def test_invalid_json_retries_once_with_only_safe_error_context(tmp_path, monkey
 
     assert entries[0].status == "VERIFIED"
     assert provider.calls == 2
-    assert "not valid JSON" in provider.messages_seen[1][-1]["content"]
+    assert "did not contain a JSON object" in provider.messages_seen[1][-1]["content"]
     assert "private analyst code" not in json.dumps(provider.messages_seen)
 
 
-def test_invalid_json_after_retry_becomes_unverifiable(tmp_path, monkeypatch):
-    provider = ScriptedFakeProvider(["not-json", "still-not-json"])
+def test_invalid_json_after_retry_is_diagnosable_and_not_cached(tmp_path, monkeypatch):
+    provider = ScriptedFakeProvider([
+        "not-json",
+        "still-not-json contact test.person@example.com",
+        "not-json",
+        "still-not-json contact test.person@example.com",
+    ])
     monkeypatch.setattr(
         "core.verify.agent.run_sql",
         lambda *args: pytest.fail("Invalid replies must not run SQL."),
     )
+    inputs = _verifier_inputs(tmp_path, provider)
 
-    entries = verify(**_verifier_inputs(tmp_path, provider))
+    entries = verify(**inputs)
 
     assert entries[0].status == "UNVERIFIABLE"
     assert "remained invalid after one retry" in entries[0].reason
+    assert "did not contain a JSON object" in entries[0].reason
+    assert "PII-masked raw reply head (first 300 characters)" in entries[0].reason
+    assert "still-not-json" in entries[0].reason
+    assert "test.person@example.com" not in entries[0].reason
+    assert "@example.com" in entries[0].reason
+    assert entries[0].verifier_attempts == 2
     assert provider.calls == 2
+
+    rerun_entries = verify(**inputs)
+
+    assert rerun_entries[0].status == "UNVERIFIABLE"
+    assert rerun_entries[0].verifier_attempts == 2
+    assert provider.calls == 4
+    assert not list((tmp_path / "cache").glob("*.json"))
 
 
 @pytest.mark.parametrize(
@@ -634,6 +710,7 @@ def test_execution_error_gets_one_repair_attempt(tmp_path, monkeypatch):
     entries = verify(**_verifier_inputs(tmp_path, provider))
 
     assert entries[0].status == "VERIFIED"
+    assert entries[0].verifier_attempts == 2
     assert provider.calls == 2
     assert "DuckDB could not find column missing." in provider.messages_seen[1][-1]["content"]
     assert "private analyst code" not in json.dumps(provider.messages_seen)

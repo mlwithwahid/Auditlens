@@ -122,6 +122,7 @@ class LedgerEntry(BaseModel):
     cleaning_flags_for_columns_used: list[CleaningFlag]
     cleaning_version: str = Field(min_length=1)
     verifier_model: str = Field(min_length=1)
+    verifier_attempts: int = Field(default=0, ge=0)
     verifier_cost_usd: float = Field(ge=0)
     verifier_latency_s: float = Field(ge=0)
 

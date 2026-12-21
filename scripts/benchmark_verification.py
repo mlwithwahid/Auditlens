@@ -131,12 +131,14 @@ def write_verifier_cache(
     input_tokens: int,
     output_tokens: int,
     verifier_latency_s: float,
+    verifier_attempts: int = 0,
 ) -> Path:
     key = cache_key(metadata)
     path = cache_directory / f"{key}.json"
     multirow = row_count is not None and row_count > 1
     payload: dict[str, object] = {
         "cache_schema_version": CACHE_SCHEMA_VERSION,
+        "cacheable": True,
         "cache_key": key,
         "key": dict(metadata),
         "verifier_model": metadata["verifier_model"],
@@ -157,6 +159,7 @@ def write_verifier_cache(
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "verifier_latency_s": verifier_latency_s,
+        "verifier_attempts": verifier_attempts,
     }
     write_json_atomic(path, payload)
     return path
@@ -214,6 +217,8 @@ def find_verifier_cache(
             continue
         if payload.get("source_sha256") != source_sha256:
             continue
+        if payload.get("cacheable") is not True:
+            continue
         matches.append((path, payload))
     if len(matches) > 1:
         raise ValueError(
@@ -259,6 +264,7 @@ def ledger_from_cache(
         cleaning_version = metadata.get("cleaning_version")
     cost = payload.get("verifier_cost_usd")
     latency = payload.get("verifier_latency_s")
+    attempts = payload.get("verifier_attempts", 0)
     if (
         not isinstance(verifier_model, str)
         or not isinstance(cleaning_version, (str, int))
@@ -266,6 +272,9 @@ def ledger_from_cache(
         or isinstance(cost, bool)
         or not isinstance(latency, (int, float))
         or isinstance(latency, bool)
+        or not isinstance(attempts, int)
+        or isinstance(attempts, bool)
+        or attempts < 0
     ):
         raise ValueError("Verifier cache metadata is incomplete.")
     return ledger_from_cached_outcome(
@@ -284,6 +293,7 @@ def ledger_from_cache(
         verifier_model=verifier_model,
         verifier_cost_usd=float(cost),
         verifier_latency_s=float(latency),
+        verifier_attempts=attempts,
     )
 
 

@@ -137,3 +137,13 @@
 - Changed: counter-based exclusive result, verification, and mutation JSON outputs; fixed-clock regression coverage
 - Tests: pytest -q passed twice (250 each); ruff check . passed
 - Left open: none
+
+## 21-12-2026 - verifier reply diagnostic
+- Changed: added uncached verifier raw-reply diagnostic, FakeProvider output-format test, and this log
+- Tests: pytest -q 251 passed (Docker); ruff check . passed
+- Left open: run the diagnostic on the real model and approve any parsing fix
+
+## 21-12-2026 - verifier reply robustness
+- Changed: verifier parsing, failure-cache gating, ledger diagnostics/attempt counts, and focused tests
+- Tests: pytest -q 261 passed (Docker); ruff check . passed
+- Left open: none

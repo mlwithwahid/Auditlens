@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from core.agents import Figure
 from core.cleaning import CLEANING_VERSION, CleaningResult, clean_table
-from core.ingest import load_table, profile
+from core.ingest import load_table, mask_text, profile
 from core.llm import (
     Completion,
     LLMClient,
@@ -53,11 +53,13 @@ class VerifierOutputError(ValueError):
         cost_usd: float = 0.0,
         input_tokens: int = 0,
         output_tokens: int = 0,
+        raw_reply: str | None = None,
     ) -> None:
         super().__init__(message)
         self.cost_usd = cost_usd
         self.input_tokens = input_tokens
         self.output_tokens = output_tokens
+        self.raw_reply = raw_reply
 
 
 def _schema_error(error: ValidationError) -> str:
@@ -68,18 +70,68 @@ def _schema_error(error: ValidationError) -> str:
     return ", ".join(issues)
 
 
+def _extract_single_json_object(text: str) -> dict[str, object]:
+    decoder = json.JSONDecoder()
+    objects: list[dict[str, object]] = []
+    found_non_object_value = False
+    position = 0
+    while position < len(text):
+        if text[position] not in "{[":
+            position += 1
+            continue
+        try:
+            payload, end = decoder.raw_decode(text, position)
+        except json.JSONDecodeError:
+            position += 1
+            continue
+        if isinstance(payload, dict):
+            objects.append(payload)
+            if len(objects) > 1:
+                raise VerifierOutputError(
+                    "Verifier response contained multiple JSON objects; "
+                    "exactly one is required.",
+                    raw_reply=text,
+                )
+            position = end
+        else:
+            found_non_object_value = True
+            position += 1
+    if found_non_object_value:
+        raise VerifierOutputError(
+            "Verifier response contained a JSON value that was not an object.",
+            raw_reply=text,
+        )
+    if not objects:
+        raise VerifierOutputError(
+            "Verifier response did not contain a JSON object.",
+            raw_reply=text,
+        )
+    return objects[0]
+
+
 def parse_verifier_reply(text: str) -> VerifierReply:
-    try:
-        payload = json.loads(text)
-    except json.JSONDecodeError as error:
-        raise VerifierOutputError("Verifier response was not valid JSON.") from error
+    payload = _extract_single_json_object(text)
+    if "kind" not in payload and "type" in payload:
+        raise VerifierOutputError(
+            "Verifier response used 'type'; expected 'kind'.",
+            raw_reply=text,
+        )
     try:
         return VERIFIER_REPLY_ADAPTER.validate_python(payload)
     except ValidationError as error:
         raise VerifierOutputError(
             "Verifier response did not match the required schema: "
-            f"{_schema_error(error)}."
+            f"{_schema_error(error)}.",
+            raw_reply=text,
         ) from error
+
+
+def _invalid_reply_reason(error: VerifierOutputError) -> str:
+    raw_head = mask_text(error.raw_reply or "")[:300]
+    return (
+        f"Verifier response remained invalid after one retry: {error}. "
+        f"PII-masked raw reply head (first 300 characters): {raw_head}"
+    )
 
 
 class VerifierAgent:
@@ -152,6 +204,7 @@ class VerifierAgent:
             messages,
             self.verifier_model,
             provider=self.provider,
+            use_cache=False,
         )
         try:
             reply = parse_verifier_reply(completion.text)
@@ -161,6 +214,7 @@ class VerifierAgent:
                 cost_usd=completion.cost_usd,
                 input_tokens=completion.input_tokens,
                 output_tokens=completion.output_tokens,
+                raw_reply=error.raw_reply,
             ) from error
         return (
             reply,
@@ -184,6 +238,8 @@ class VerificationRun:
     input_tokens: int
     output_tokens: int
     verifier_latency_s: float
+    verifier_attempts: int
+    cacheable: bool
 
 
 def _cleaned_fingerprint(
@@ -313,6 +369,7 @@ def _final_ledger(
     verifier_model: str,
     verifier_cost_usd: float,
     verifier_latency_s: float,
+    verifier_attempts: int = 0,
 ) -> list[LedgerEntry]:
     return build_ledger_entries(
         question_id,
@@ -323,6 +380,7 @@ def _final_ledger(
         verifier_model=verifier_model,
         verifier_cost_usd=verifier_cost_usd,
         verifier_latency_s=verifier_latency_s,
+        verifier_attempts=verifier_attempts,
     )
 
 
@@ -339,6 +397,7 @@ def ledger_from_cached_outcome(
     verifier_model: str,
     verifier_cost_usd: float,
     verifier_latency_s: float,
+    verifier_attempts: int = 0,
 ) -> list[LedgerEntry]:
     """Rebuild claim comparisons from cached SQL output without a model call."""
     figures = list(analyst_figures)
@@ -362,6 +421,7 @@ def ledger_from_cached_outcome(
         verifier_model=verifier_model,
         verifier_cost_usd=verifier_cost_usd,
         verifier_latency_s=verifier_latency_s,
+        verifier_attempts=verifier_attempts,
     )
 
 
@@ -409,6 +469,8 @@ def verify_detailed(
     columns: list[str] | None = None
     rows: list[list[object]] | None = None
     failure_reason: str | None = None
+    cacheable = False
+    verifier_attempts = 0
     invalid_retries = 0
     execution_retries = 0
     retry_error: str | None = None
@@ -431,6 +493,7 @@ def verify_detailed(
         )
 
         for call_number in range(1, MAX_MODEL_CALLS + 1):
+            verifier_attempts += 1
             messages = list(original_messages)
             if retry_error:
                 messages.append({"role": "user", "content": retry_error})
@@ -454,7 +517,7 @@ def verify_detailed(
                     continue
                 comparison = _unverifiable_comparison(
                     figures,
-                    f"Verifier response remained invalid after one retry: {error}",
+                    _invalid_reply_reason(error),
                 )
                 failure_reason = comparison.results[0].reason
                 break
@@ -462,6 +525,7 @@ def verify_detailed(
             if isinstance(reply, (UnverifiableReply, RefusalReply)):
                 comparison = _unverifiable_comparison(figures, reply.reason)
                 failure_reason = reply.reason
+                cacheable = True
                 break
 
             verifier_sql = reply.sql
@@ -496,6 +560,8 @@ def verify_detailed(
                 failure_reason = outcome.rejection.reason
             elif outcome.failure_reason:
                 failure_reason = outcome.failure_reason
+            else:
+                cacheable = True
             break
         else:
             comparison = _unverifiable_comparison(
@@ -514,6 +580,7 @@ def verify_detailed(
             verifier_model=verifier.verifier_model,
             verifier_cost_usd=total_cost,
             verifier_latency_s=latency_s,
+            verifier_attempts=verifier_attempts,
         )
         return VerificationRun(
             ledger=ledger,
@@ -528,6 +595,8 @@ def verify_detailed(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             verifier_latency_s=latency_s,
+            verifier_attempts=verifier_attempts,
+            cacheable=cacheable,
         )
 
 

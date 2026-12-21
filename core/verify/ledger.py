@@ -17,6 +17,7 @@ def build_ledger_entries(
     cleaning_version: str,
     verifier_model: str,
     verifier_cost_usd: float,
+    verifier_attempts: int = 0,
     verifier_latency_s: float = 0.0,
 ) -> list[LedgerEntry]:
     """Create one ledger entry per figure, aligned by list position."""
@@ -45,6 +46,7 @@ def build_ledger_entries(
             cleaning_flags_for_columns_used=result.cleaning_flags_for_columns_used,
             cleaning_version=cleaning_version,
             verifier_model=verifier_model,
+            verifier_attempts=verifier_attempts,
             verifier_cost_usd=verifier_cost_usd,
             verifier_latency_s=verifier_latency_s,
         ))
