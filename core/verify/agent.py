@@ -286,6 +286,7 @@ class VerificationRun:
     rows: list[list[object]] | None
     failure_reason: str | None
     cleaned_data_sha256: str
+    profile_sha256: str
     cleaning_log: list[dict[str, object]]
     verifier_model: str
     verifier_cost_usd: float
@@ -316,16 +317,37 @@ def _cleaned_fingerprint(
     return fingerprint.hexdigest(), cleaning_log
 
 
-def cleaned_data_fingerprint(dataset_path: str | Path) -> str:
-    """Hash the verifier-cleaned Parquet and its cleaning log without saving either."""
+def _profile_fingerprint(profile_payload: dict[str, object]) -> str:
+    encoded = json.dumps(
+        profile_payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def verifier_fingerprints(dataset_path: str | Path) -> tuple[str, str]:
+    """Return hashes of the verifier-cleaned data and exact profile payload."""
     source = Path(dataset_path).resolve(strict=True)
     if not source.is_file():
         raise ValueError(f"Dataset path is not a file: {source}")
     dataset = load_table(source)
     with tempfile.TemporaryDirectory(prefix="auditlens-verifier-fingerprint-") as work_dir:
         cleaning = clean_table(dataset, "verifier", work_dir)
-        fingerprint, _ = _cleaned_fingerprint(cleaning)
-    return fingerprint
+        data_fingerprint, _ = _cleaned_fingerprint(cleaning)
+        profile_payload = profile(
+            cleaning.dataframe,
+            cleaning_logs=cleaning.logs,
+            cleaning_enabled=True,
+        ).model_dump(mode="json")
+        profile_payload.pop("cleaning_summary")
+        return data_fingerprint, _profile_fingerprint(profile_payload)
+
+
+def cleaned_data_fingerprint(dataset_path: str | Path) -> str:
+    """Hash the verifier-cleaned Parquet and its cleaning log without saving either."""
+    return verifier_fingerprints(dataset_path)[0]
 
 
 def _unverifiable_comparison(
@@ -537,6 +559,7 @@ def verify_detailed(
         )
         profile_payload = dataset_profile.model_dump(mode="json")
         cleaning_summary = profile_payload.pop("cleaning_summary")
+        profile_sha256 = _profile_fingerprint(profile_payload)
         parquet_path = cleaning.parquet_path
         cleaned_data_sha256, cleaning_log = _cleaned_fingerprint(cleaning)
         original_messages = verifier.messages(
@@ -658,6 +681,7 @@ def verify_detailed(
             rows=rows,
             failure_reason=failure_reason,
             cleaned_data_sha256=cleaned_data_sha256,
+            profile_sha256=profile_sha256,
             cleaning_log=cleaning_log,
             verifier_model=verifier.verifier_model,
             verifier_cost_usd=total_cost,

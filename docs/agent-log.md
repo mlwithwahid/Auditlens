@@ -162,3 +162,19 @@
 - Changed: scripts/run_benchmark.py, tests/test_benchmark.py
 - Tests: pytest -q 277 passed (Docker); ruff check . passed
 - Left open: none
+
+## 21-12-2026 - combined report metrics
+- Changed: scripts/run_benchmark.py, tests/test_benchmark.py
+- Tests: pytest -q 280 passed (Docker); ruff check . passed
+- Left open: none
+
+## 21-12-2026 - first usable AuditLens flow
+- Changed: core/service.py, core/agents/analyst.py, apps/api/main.py, apps/ui/streamlit_app.py
+  requirements.txt, README.md, tests/test_api.py, tests/test_service.py, tests/test_service_e2e.py
+- Tests: pytest -q 293 passed (Docker); ruff check . passed
+- Left open: none
+
+## 21-12-2026 - profile payload and PII masking
+- Changed: core/ingest/pii.py, profile.py, __init__.py; core/verify/agent.py, __init__.py; scripts/benchmark_verification.py, run_benchmark.py; tests/test_ingest.py, test_analyst.py, test_benchmark.py
+- Tests: pytest -q 296 passed (Docker); ruff check . passed
+- Left open: no profile truncation found; h007's refusal needs run/model-level diagnosis.

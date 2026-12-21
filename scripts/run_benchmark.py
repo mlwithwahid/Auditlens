@@ -31,7 +31,7 @@ from core.agents import (
 from core.agents.analyst import DEFAULT_PROMPT_FILE as DEFAULT_ANALYST_PROMPT_FILE
 from core.cleaning import CLEANING_VERSION as VERIFIER_CLEANING_VERSION
 from core.eval_scoring import ScoreOutcome, ScoreStatus, score_response
-from core.ingest import mask_text
+from core.ingest import mask_structured_text, mask_text
 from core.llm.client import (
     DEFAULT_MODELS_FILE,
     DEFAULT_SPEND_FILE,
@@ -48,9 +48,9 @@ from core.llm.types import Completion, Provider
 from core.verify import DEFAULT_PROMPT_FILE as DEFAULT_VERIFIER_PROMPT_FILE
 from core.verify import (
     VerificationRun,
-    cleaned_data_fingerprint,
     is_transient_verifier_error,
     ledger_from_cached_outcome,
+    verifier_fingerprints,
     verify_detailed,
 )
 from eval.ground_truth import (
@@ -615,13 +615,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _mask_record_text(value: Any) -> Any:
-    if isinstance(value, str):
-        return mask_text(value)
-    if isinstance(value, list):
-        return [_mask_record_text(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _mask_record_text(item) for key, item in value.items()}
-    return value
+    return mask_structured_text(value)
 
 
 def _is_sandbox_failure(error: BaseException) -> bool:
@@ -2309,7 +2303,7 @@ def _verify_results(
             raise ValueError(
                 f"Dataset hash does not match the saved record for question {record['id']}."
             )
-        data_hash = cleaned_data_fingerprint(dataset_file)
+        data_hash, profile_hash = verifier_fingerprints(dataset_file)
         metadata = cache_key_metadata(
             dataset=str(record.get("dataset")),
             variant=str(record.get("variant")),
@@ -2318,6 +2312,7 @@ def _verify_results(
             clean_on=clean_on,
             verifier_model=selected_model,
             cleaned_data_sha256=data_hash,
+            profile_sha256=profile_hash,
         )
         target_cache = cache_path(cache_dir, metadata)
         cached: dict[str, object] | None = None
@@ -2335,6 +2330,7 @@ def _verify_results(
             "dataset_file": dataset_file,
             "source_sha256": source_hash,
             "cleaned_data_sha256": data_hash,
+            "profile_sha256": profile_hash,
             "metadata": metadata,
             "cache": cached,
         })
@@ -2448,6 +2444,10 @@ def _verify_results(
                     raise ValueError(
                         f"Dataset changed during verification for question {question_id}."
                     )
+                if outcome.profile_sha256 != item["profile_sha256"]:
+                    raise ValueError(
+                        f"Dataset profile changed during verification for question {question_id}."
+                    )
                 ledger = outcome.ledger
                 if not simulated:
                     added_cost = spaced_provider.cost_usd - provider_cost_before
@@ -2536,6 +2536,7 @@ def _verify_results(
                 clean_on=clean_on,
                 verifier_model=selected_model,
                 cleaned_data_sha256=str(item["cleaned_data_sha256"]),
+                profile_sha256=str(item["profile_sha256"]),
             ),
             "added_cost_usd": added_cost,
             "added_latency_s": added_latency,
@@ -2680,12 +2681,15 @@ def _combined_dimension_metrics(
         correctness: {status: 0 for status in ("VERIFIED", "MISMATCH", "UNVERIFIABLE")}
         for correctness in ("correct", "wrong")
     }
-    not_run = 0
+    no_figures = 0
+    infrastructure_questions = 0
     for question in questions:
         correctness = str(question["correctness"])
         status = str(question["status"])
-        if status == "NOT_RUN":
-            not_run += 1
+        if status == "NO_FIGURES":
+            no_figures += 1
+        elif status == "NOT_RUN":
+            infrastructure_questions += 1
         else:
             matrix[correctness][status] += 1
     correct_count = sum(matrix["correct"].values())
@@ -2693,7 +2697,8 @@ def _combined_dimension_metrics(
     eligible_count = correct_count + wrong_count
     return {
         "confusion_matrix": matrix,
-        "not_run_question_count": not_run,
+        "no_figures_question_count": no_figures,
+        "infrastructure_question_count": infrastructure_questions,
         "correct_question_count": correct_count,
         "wrong_question_count": wrong_count,
         "catch_rate_on_wrong": (matrix["wrong"]["MISMATCH"] / wrong_count if wrong_count else None),
@@ -2733,12 +2738,17 @@ def _combined_verification_metrics(
     total_claim_count = 0
     total_cost = 0.0
     total_latency = 0.0
+    wrongly_refused_question_count = 0
+    all_claims: list[tuple[Mapping[str, object], Mapping[str, object]]] = []
+    mismatch_examples: list[dict[str, object]] = []
     by_dataset: dict[str, list[Mapping[str, object]]] = defaultdict(list)
     by_variant: dict[str, list[Mapping[str, object]]] = defaultdict(list)
 
     for question in question_rows:
         by_dataset[str(question["dataset"])].append(question)
         by_variant[str(question["variant"])].append(question)
+        if question.get("analyst_status") == "wrongly_refused":
+            wrongly_refused_question_count += 1
         status = str(question["status"])
         ledger = question["ledger"]
         if not isinstance(ledger, list):
@@ -2750,6 +2760,14 @@ def _combined_verification_metrics(
             if claim_status in claim_status_counts:
                 claim_status_counts[str(claim_status)] += 1
             total_claim_count += 1
+            all_claims.append((question, entry))
+            if claim_status == "MISMATCH":
+                mismatch_examples.append({
+                    "question_id": question["id"],
+                    "analyst_value": entry.get("analyst_value"),
+                    "verifier_value": entry.get("verifier_value"),
+                    "verifier_sql": entry.get("verifier_sql"),
+                })
             if claim_status == "UNVERIFIABLE":
                 category = _unverifiable_reason_category(entry.get("reason", ""))
                 reasons[category] += 1
@@ -2773,12 +2791,77 @@ def _combined_verification_metrics(
     claim_latency = total_latency / total_claim_count if total_claim_count else 0.0
     wrong_count = int(totals["wrong_question_count"])
     correct_count = int(totals["correct_question_count"])
+    distinct_claims: dict[
+        tuple[str, str, str, int | float | str], dict[str, object]
+    ] = {}
+    status_priority = {"NOT_RUN": 0, "VERIFIED": 1, "UNVERIFIABLE": 2, "MISMATCH": 3}
+    for question, entry in all_claims:
+        analyst_value = entry.get("analyst_value")
+        if not isinstance(analyst_value, (int, float, str)) or isinstance(
+            analyst_value, bool
+        ):
+            raise ValueError("A verifier claim must have a scalar analyst value.")
+        key = (
+            str(question["dataset"]),
+            str(question["variant"]),
+            str(question["id"]),
+            analyst_value,
+        )
+        claim = distinct_claims.get(key)
+        if claim is None:
+            distinct_claims[key] = {
+                "correctness": question["correctness"],
+                "status": entry.get("status"),
+            }
+            continue
+        if question["correctness"] == "wrong":
+            claim["correctness"] = "wrong"
+        if status_priority.get(str(entry.get("status")), -1) > status_priority.get(
+            str(claim["status"]), -1
+        ):
+            claim["status"] = entry.get("status")
+
+    distinct_confusion = {
+        correctness: {status: 0 for status in ("VERIFIED", "MISMATCH", "UNVERIFIABLE")}
+        for correctness in ("correct", "wrong")
+    }
+    distinct_not_run_count = 0
+    for claim in distinct_claims.values():
+        claim_status = str(claim["status"])
+        if claim_status == "NOT_RUN":
+            distinct_not_run_count += 1
+        else:
+            distinct_confusion[str(claim["correctness"])][claim_status] += 1
+    distinct_wrong_count = sum(distinct_confusion["wrong"].values())
+    distinct_correct_count = sum(distinct_confusion["correct"].values())
+    distinct_caught = distinct_confusion["wrong"]["MISMATCH"]
+    distinct_false_alarms = distinct_confusion["correct"]["MISMATCH"]
     totals.update(
         {
             "claim_count": total_claim_count,
             "claim_status_counts": claim_status_counts,
             "cached_claim_count": cached_claim_count,
             "not_run_claim_count": claim_status_counts["NOT_RUN"],
+            "wrongly_refused_question_count": wrongly_refused_question_count,
+            "mismatch_examples": mismatch_examples,
+            "distinct_claim_count": len(distinct_claims),
+            "repeated_claims_collapsed": total_claim_count - len(distinct_claims),
+            "distinct_not_run_claim_count": distinct_not_run_count,
+            "distinct_confusion_matrix": distinct_confusion,
+            "distinct_catch_rate_on_wrong": (
+                distinct_caught / distinct_wrong_count if distinct_wrong_count else None
+            ),
+            "distinct_catch_rate_wilson_95": _wilson_metric(
+                distinct_caught, distinct_wrong_count
+            ),
+            "distinct_false_alarm_rate_on_correct": (
+                distinct_false_alarms / distinct_correct_count
+                if distinct_correct_count
+                else None
+            ),
+            "distinct_false_alarm_rate_wilson_95": _wilson_metric(
+                distinct_false_alarms, distinct_correct_count
+            ),
             "catch_rate_wilson_95": _wilson_metric(
                 int(totals["confusion_matrix"]["wrong"]["MISMATCH"]), wrong_count
             ),
@@ -2799,7 +2882,7 @@ def _combined_verification_metrics(
             "by_variant": {
                 key: _combined_dimension_metrics(rows) for key, rows in sorted(by_variant.items())
             },
-            "not_run_count": int(totals["not_run_question_count"]),
+            "no_figures_question_count": int(totals["no_figures_question_count"]),
             "rate_denominator_question_count": eligible_questions,
         }
     )
@@ -2892,7 +2975,7 @@ def _verify_many_preflight(
                 raise ValueError(
                     f"Dataset hash does not match the saved record for question {record['id']}."
                 )
-            data_hash = cleaned_data_fingerprint(dataset_file)
+            data_hash, profile_hash = verifier_fingerprints(dataset_file)
             metadata = cache_key_metadata(
                 dataset=str(record.get("dataset")),
                 variant=str(record.get("variant")),
@@ -2901,6 +2984,7 @@ def _verify_many_preflight(
                 clean_on=clean_on,
                 verifier_model=selected_model,
                 cleaned_data_sha256=data_hash,
+                profile_sha256=profile_hash,
             )
             target_cache = cache_path(cache_dir, metadata)
             cached = None
@@ -2969,6 +3053,19 @@ def _write_combined_verification(
         return path
 
 
+def _format_mismatch_example(example: Mapping[str, object]) -> str:
+    masked_example = _mask_json_text(dict(example))
+    fields = ("question_id", "analyst_value", "verifier_value", "verifier_sql")
+    cells = [
+        json.dumps(masked_example.get(key), ensure_ascii=False, allow_nan=False)
+        for key in fields
+    ]
+    return " | ".join(
+        cell.replace("|", "\\|").replace("\n", " ")
+        for cell in cells
+    )
+
+
 def _verify_many(
     result_files: Sequence[str],
     *,
@@ -3030,10 +3127,20 @@ def _verify_many(
         for source_record in source_records:
             if ids is not None and source_record["id"] not in ids:
                 continue
-            result = results_by_id.get(str(source_record["id"]))
-            ledger = result.get("ledger", []) if result else []
-            if not isinstance(ledger, list):
-                ledger = []
+            figures = source_record.get("figures")
+            has_figures = isinstance(figures, list) and bool(figures)
+            result = results_by_id.get(str(source_record["id"])) if has_figures else None
+            if has_figures and result is None:
+                raise ValueError(
+                    f"Verifier result is missing for question {source_record['id']} "
+                    f"in {source_path.name}."
+                )
+            ledger = result.get("ledger") if result else []
+            if not isinstance(ledger, list) or (has_figures and not ledger):
+                raise ValueError(
+                    f"Verifier ledger is missing for question {source_record['id']} "
+                    f"in {source_path.name}."
+                )
             question_rows.append(
                 {
                     "id": str(source_record["id"]),
@@ -3047,7 +3154,8 @@ def _verify_many(
                     "correctness": (
                         "correct" if source_record.get("status") == "correct" else "wrong"
                     ),
-                    "status": question_status(ledger) if ledger else "NOT_RUN",
+                    "analyst_status": source_record.get("status"),
+                    "status": question_status(ledger) if has_figures else "NO_FIGURES",
                     "ledger": ledger,
                     "cached_claim_ids": result.get("cached_claim_ids", []) if result else [],
                     "added_cost_usd": result.get("added_cost_usd", 0.0) if result else 0.0,
@@ -3082,9 +3190,38 @@ def _verify_many(
     )
     print(
         f"Combined verification: confusion={metrics['confusion_matrix']}; "
-        f"NOT_RUN questions={metrics['not_run_count']}, "
+        f"no_figures questions={metrics['no_figures_question_count']}, "
         f"NOT_RUN claims={metrics['not_run_claim_count']}."
     )
+    print(
+        f"no_figures questions={metrics['no_figures_question_count']} "
+        "(analyst produced no figure: sandbox error, invalid output, refusal, or provider error); "
+        f"NOT_RUN claims={metrics['not_run_claim_count']} "
+        "(claims not verified because of real verifier infrastructure failures)."
+    )
+    print(
+        f"Claims total={metrics['claim_count']}; "
+        f"distinct claims={metrics['distinct_claim_count']}; "
+        f"repeats collapsed={metrics['repeated_claims_collapsed']}."
+    )
+    print(
+        f"Distinct confusion={metrics['distinct_confusion_matrix']}; "
+        f"catch rate on wrong={metrics['distinct_catch_rate_on_wrong']} "
+        f"(Wilson 95% {metrics['distinct_catch_rate_wilson_95']['lower']}–"
+        f"{metrics['distinct_catch_rate_wilson_95']['upper']}, "
+        f"{metrics['distinct_catch_rate_wilson_95']['successes']}/"
+        f"{metrics['distinct_catch_rate_wilson_95']['trials']}); "
+        f"false-alarm rate on correct={metrics['distinct_false_alarm_rate_on_correct']} "
+        f"(Wilson 95% {metrics['distinct_false_alarm_rate_wilson_95']['lower']}–"
+        f"{metrics['distinct_false_alarm_rate_wilson_95']['upper']}, "
+        f"{metrics['distinct_false_alarm_rate_wilson_95']['successes']}/"
+        f"{metrics['distinct_false_alarm_rate_wilson_95']['trials']})."
+    )
+    print(f"Wrongly refused analyst questions: {metrics['wrongly_refused_question_count']}.")
+    print("MISMATCH examples (verifier SQL only; no dataset rows):")
+    print("question_id | analyst_value | verifier_value | verifier_sql")
+    for example in metrics["mismatch_examples"]:
+        print(_format_mismatch_example(example))
     print(
         f"Catch rate on wrong={metrics['catch_rate_on_wrong']} "
         f"(Wilson 95% {metrics['catch_rate_wilson_95']['lower']}–"
@@ -3118,7 +3255,13 @@ def _verify_many(
                 f"\n## {datetime.now().strftime('%d-%m-%Y')} - Combined verifier benchmark\n"
                 f"- Files: {', '.join(path.name for path in paths)}; "
                 f"confusion matrix: {metrics['confusion_matrix']}; "
-                f"NOT_RUN questions: {metrics['not_run_count']}\n"
+                f"no_figures questions: {metrics['no_figures_question_count']}; "
+                f"NOT_RUN claims: {metrics['not_run_claim_count']}; "
+                f"wrongly refused questions: {metrics['wrongly_refused_question_count']}\n"
+                f"- Claims total: {metrics['claim_count']}; "
+                f"distinct claims: {metrics['distinct_claim_count']}; "
+                f"repeats collapsed: {metrics['repeated_claims_collapsed']}; "
+                f"distinct confusion matrix: {metrics['distinct_confusion_matrix']}\n"
                 f"- Catch rate: {metrics['catch_rate_on_wrong']}; "
                 f"false-alarm rate: {metrics['false_alarm_rate_on_correct']}; "
                 f"unverifiable rate: {metrics['unverifiable_rate']}\n"
@@ -3195,7 +3338,7 @@ def _mutate_results(
             if not isinstance(other_figures, list):
                 continue
             dataset_text_pool.extend(
-                mask_text(other["value"])
+                other["value"]
                 for other in other_figures
                 if isinstance(other, dict) and isinstance(other.get("value"), str)
             )

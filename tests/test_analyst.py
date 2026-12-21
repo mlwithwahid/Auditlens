@@ -15,8 +15,10 @@ from core.agents.analyst import (
     _parse_figures,
     _parse_model_response,
 )
+from core.ingest import load_table, profile
 from core.llm import Completion, FakeProvider
 from core.sandbox.runner import SandboxResult
+from core.verify import VerifierAgent
 
 
 class ScriptedFakeProvider(FakeProvider):
@@ -112,6 +114,41 @@ def test_cleaning_precedes_profile_and_summary_reaches_analyst(tmp_path):
     assert any("strip_whitespace" in line for line in profile_payload["cleaning_summary"])
     assert any("currency_to_float" in line for line in profile_payload["cleaning_summary"])
     assert any("normalize_case" in line for line in profile_payload["cleaning_summary"])
+
+
+def test_last_of_forty_columns_reaches_analyst_and_verifier_payloads(tmp_path):
+    column_names = [f"column_{index:02d}" for index in range(39)] + ["last_column_name"]
+    dataset_file = tmp_path / "forty_columns.csv"
+    dataset_file.write_text(
+        ",".join(column_names) + "\n" + ",".join(str(index) for index in range(40)) + "\n",
+        encoding="utf-8",
+    )
+    analyst_provider = ScriptedFakeProvider([
+        '{"type":"refusal","message":"Cannot answer this question."}',
+    ])
+    make_agent(tmp_path, analyst_provider).run(dataset_file, "Count rows")
+    analyst_payload = json.loads(
+        analyst_provider.messages_seen[0][0]["content"].split("\n\n", 1)[1]
+    )
+    verifier_profile = profile(load_table(dataset_file)).model_dump(mode="json")
+    cleaning_summary = verifier_profile.pop("cleaning_summary")
+    prompt_file = tmp_path / "verifier_system.txt"
+    prompt_file.write_text("test-only prompt", encoding="utf-8")
+    verifier = VerifierAgent(
+        provider=FakeProvider(),
+        verifier_model="fake-small",
+        prompt_file=prompt_file,
+        cache_dir=tmp_path / "verifier-cache",
+        spend_file=tmp_path / "verifier-spend.json",
+    )
+    verifier_content = verifier.messages(
+        "Count rows",
+        verifier_profile,
+        cleaning_summary,
+    )[0]["content"]
+
+    assert analyst_payload["profile"]["columns"][-1]["name"] == "last_column_name"
+    assert '"last_column_name"' in verifier_content
 
 
 def test_clarifying_question_response_is_validated_and_returned(tmp_path):

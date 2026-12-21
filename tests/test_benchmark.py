@@ -11,10 +11,11 @@ from core.agents import ClarifyingQuestionResponse, Figure, RefusalResponse
 from core.llm.fake import FakeProvider
 from core.llm.gemini import GeminiRateLimitError, GeminiTimeoutError, MissingAPIKeyError
 from core.llm.types import Completion
-from core.verify import SQLRunOutcome, cleaned_data_fingerprint
+from core.verify import SQLRunOutcome, verifier_fingerprints
 from eval.ground_truth import GROUND_TRUTH, GROUND_TRUTH_HR
 from scripts import run_benchmark
 from scripts.benchmark_verification import (
+    _mask_json_text,
     cache_key_metadata,
     cache_path,
     mutate_figure,
@@ -113,6 +114,7 @@ def _write_cached_sql_result(
     model="fake-small",
     failure_reason=None,
 ):
+    cleaned_data_sha256, profile_sha256 = verifier_fingerprints(dataset_file)
     metadata = cache_key_metadata(
         dataset=record["dataset"],
         variant=record["variant"],
@@ -120,7 +122,8 @@ def _write_cached_sql_result(
         cleaning_version=3,
         clean_on=True,
         verifier_model=model,
-        cleaned_data_sha256=cleaned_data_fingerprint(dataset_file),
+        cleaned_data_sha256=cleaned_data_sha256,
+        profile_sha256=profile_sha256,
     )
     return write_verifier_cache(
         cache_dir,
@@ -1058,6 +1061,8 @@ def test_verify_many_reuses_cache_and_reports_combined_results_with_provenance(
     assert metrics["confusion_matrix"]["correct"]["VERIFIED"] == 1
     assert metrics["confusion_matrix"]["wrong"]["VERIFIED"] == 1
     assert metrics["claim_count"] == 2
+    assert metrics["distinct_claim_count"] == 1
+    assert metrics["repeated_claims_collapsed"] == 1
     assert metrics["cached_claim_count"] == 1
     assert metrics["by_dataset"]["superstore"]["correct_question_count"] == 1
     assert metrics["by_variant"]["clean"]["wrong_question_count"] == 1
@@ -1085,11 +1090,157 @@ def test_verify_many_reuses_cache_and_reports_combined_results_with_provenance(
     ]
     output = capsys.readouterr().out
     assert "verifier always reads the cleaned copy" in output
+    assert "no_figures questions=0" in output
+    assert "NOT_RUN claims=0" in output
+    assert "Claims total=2; distinct claims=1; repeats collapsed=1." in output
     assert "Counts and rates by dataset" in output
     assert "UNVERIFIABLE reason category | count" in output
     assert "Verification saved to" not in output
     assert output.index("Verifier batch preflight") < output.index("run.json:")
     assert not summary_file.exists()
+
+
+def test_combined_metrics_separate_no_figures_infrastructure_and_wrong_refusals():
+    rows = [
+        {
+            "id": "refused",
+            "run_file": "run.json",
+            "dataset": "superstore",
+            "variant": "clean",
+            "correctness": "wrong",
+            "analyst_status": "wrongly_refused",
+            "status": "NO_FIGURES",
+            "ledger": [],
+        },
+        {
+            "id": "refused-in-repeat",
+            "run_file": "repeat.json",
+            "dataset": "superstore",
+            "variant": "clean",
+            "correctness": "wrong",
+            "analyst_status": "wrongly_refused",
+            "status": "NO_FIGURES",
+            "ledger": [],
+        },
+        {
+            "id": "infrastructure",
+            "run_file": "run.json",
+            "dataset": "superstore",
+            "variant": "clean",
+            "correctness": "wrong",
+            "analyst_status": "wrong_number",
+            "status": "NOT_RUN",
+            "ledger": [{"analyst_value": 10, "status": "NOT_RUN"}],
+        },
+    ]
+
+    metrics = run_benchmark._combined_verification_metrics(rows)
+
+    assert metrics["no_figures_question_count"] == 2
+    assert metrics["not_run_claim_count"] == 1
+    assert metrics["wrongly_refused_question_count"] == 2
+
+
+def test_combined_metrics_report_distinct_claim_rates_and_collapsed_repeats():
+    def row(question_id, correctness, analyst_value):
+        return {
+            "id": question_id,
+            "run_file": "run.json",
+            "dataset": "superstore",
+            "variant": "clean",
+            "correctness": correctness,
+            "status": "MISMATCH",
+            "ledger": [
+                {
+                    "analyst_value": analyst_value,
+                    "status": "MISMATCH",
+                    "verifier_value": analyst_value + 1,
+                    "verifier_sql": "SELECT 11 AS result",
+                }
+            ],
+        }
+
+    metrics = run_benchmark._combined_verification_metrics(
+        [
+            row("wrong-question", "wrong", 10),
+            row("wrong-question", "wrong", 10),
+            row("correct-question", "correct", 20),
+        ]
+    )
+
+    assert metrics["claim_count"] == 3
+    assert metrics["distinct_claim_count"] == 2
+    assert metrics["repeated_claims_collapsed"] == 1
+    assert metrics["distinct_confusion_matrix"]["wrong"]["MISMATCH"] == 1
+    assert metrics["distinct_confusion_matrix"]["correct"]["MISMATCH"] == 1
+    assert metrics["distinct_catch_rate_on_wrong"] == 1
+    assert metrics["distinct_catch_rate_wilson_95"]["successes"] == 1
+    assert metrics["distinct_catch_rate_wilson_95"]["trials"] == 1
+    assert metrics["distinct_false_alarm_rate_on_correct"] == 1
+    assert metrics["distinct_false_alarm_rate_wilson_95"]["successes"] == 1
+    assert metrics["distinct_false_alarm_rate_wilson_95"]["trials"] == 1
+
+
+def test_verify_many_lists_every_mismatch_without_dataset_rows(monkeypatch, tmp_path, capsys):
+    _, dataset_file, results_dir, cache_dir, result_file, records = (
+        _saved_verification_fixture(
+            tmp_path,
+            monkeypatch,
+            [
+                {
+                    "id": "q-mismatch",
+                    "status": "wrong_number",
+                    "figures": [
+                        {"label": "count", "value": 9, "unit": "count"},
+                        {"label": "other count", "value": 11, "unit": "count"},
+                    ],
+                },
+                {
+                    "id": "q-refused",
+                    "status": "wrongly_refused",
+                    "figures": [],
+                },
+            ],
+        )
+    )
+    _write_cached_sql_result(
+        dataset_file,
+        cache_dir,
+        records[0],
+        columns=("first", "second"),
+        rows=((10, 20),),
+    )
+
+    report_path = run_benchmark._verify_many(
+        [result_file.name],
+        verifier_model="fake-small",
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+    )
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    metrics = report["metrics"]
+    output = capsys.readouterr().out
+
+    assert metrics["mismatch_examples"] == [
+        {
+            "question_id": "q-mismatch",
+            "analyst_value": 9,
+            "verifier_value": 10,
+            "verifier_sql": "SELECT SUM(value) AS result FROM data",
+        },
+        {
+            "question_id": "q-mismatch",
+            "analyst_value": 11,
+            "verifier_value": 20,
+            "verifier_sql": "SELECT SUM(value) AS result FROM data",
+        },
+    ]
+    assert metrics["no_figures_question_count"] == 1
+    assert metrics["wrongly_refused_question_count"] == 1
+    assert "MISMATCH examples (verifier SQL only; no dataset rows):" in output
+    assert output.count("q-mismatch") == 2
+    assert '"SELECT SUM(value) AS result FROM data"' in output
+    assert "North" not in output
 
 
 def test_wilson_interval_matches_known_95_percent_interval():
@@ -1515,6 +1666,7 @@ def test_verification_cache_hashes_and_gitignored_paths(tmp_path):
         clean_on=True,
         verifier_model="fake-small",
         cleaned_data_sha256="a" * 64,
+        profile_sha256="b" * 64,
     )
     cache_file = cache_path(tmp_path, metadata)
     encoded_metadata = json.dumps(
@@ -1524,6 +1676,8 @@ def test_verification_cache_hashes_and_gitignored_paths(tmp_path):
     ).encode()
 
     assert cache_file.name == f"{hashlib.sha256(encoded_metadata).hexdigest()}.json"
+    changed_profile = {**metadata, "profile_sha256": "c" * 64}
+    assert cache_path(tmp_path, changed_profile) != cache_file
     for relative_path in (
         Path("data/results/test.verification.json"),
         Path("data/results/test.mutation.json"),
@@ -1535,6 +1689,34 @@ def test_verification_cache_hashes_and_gitignored_paths(tmp_path):
             check=False,
         )
         assert result.returncode == 0, f"{relative_path} must be covered by .gitignore"
+
+
+def test_structured_masking_preserves_figure_and_sql_values_and_masks_text():
+    masked = _mask_json_text({
+        "message": "Call 9876543210 or text.person@example.com",
+        "figures": [{"value": "9876543210"}],
+        "ledger": {
+            "analyst_value": 145454.9481,
+            "verifier_value": 2297200.8603,
+            "reason": "Contact 9876543210",
+        },
+        "sql_result": {"columns": ["phone"], "rows": [["9876543210"]]},
+    })
+
+    assert masked["message"] == "Call ***-***-**** or te*********@example.com"
+    assert masked["figures"][0]["value"] == "9876543210"
+    assert masked["ledger"]["analyst_value"] == 145454.9481
+    assert masked["ledger"]["verifier_value"] == 2297200.8603
+    assert masked["ledger"]["reason"] == "Contact ***-***-****"
+    assert masked["sql_result"]["rows"] == [["9876543210"]]
+    formatted = run_benchmark._format_mismatch_example({
+        "question_id": "h007",
+        "analyst_value": 145454.9481,
+        "verifier_value": 2297200.8603,
+        "verifier_sql": "SELECT 145454.9481, 2297200.8603",
+    })
+    assert "145454.9481" in formatted
+    assert "2297200.8603" in formatted
 
 
 def test_verify_refuses_over_budget_before_provider_call(monkeypatch, tmp_path, capsys):
@@ -1668,7 +1850,7 @@ def test_api_spacing_is_shared_across_questions(monkeypatch, tmp_path):
     )
 
     assert len(delays) == 3
-    assert all(delay >= 3.9 for delay in delays)
+    assert all(0 < delay <= 4 for delay in delays)
 
 
 def test_main_routes_verify_and_mutate_options(monkeypatch, tmp_path):

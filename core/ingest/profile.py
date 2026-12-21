@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict
 
 from core.cleaning import CleaningLog, cleaning_summary
 
-from .pii import detect_pii_columns, mask_value
+from .pii import detect_pii_columns, mask_text
 
 INJECTION_PHRASES = ("ignore previous instructions", "system prompt")
 NUMBER_TEXT_PATTERN = re.compile(
@@ -39,6 +39,7 @@ class DatasetProfile(BaseModel):
     number_text_columns: list[str]
     pii_columns: list[str]
     cleaning_summary: list[str]
+    profile_notes: list[str]
 
 
 def _json_value(value: Any) -> Any:
@@ -107,6 +108,7 @@ def profile(
     columns: list[ColumnProfile] = []
     date_text_columns: list[str] = []
     number_text_columns: list[str] = []
+    samples_truncated = False
     logs = cleaning_logs or []
     date_flags = {
         entry.column for entry in logs if entry.operation == "parse_date" and entry.flagged
@@ -140,7 +142,14 @@ def profile(
         if _looks_like_number(series):
             number_text_columns.append(str(name))
 
-        samples = [mask_value(str(value)) for value in series.dropna().drop_duplicates().head(3)]
+        text_only = not numeric and str(name) not in number_text_columns
+        samples = []
+        for value in series.dropna().drop_duplicates().head(3):
+            sample = str(value)
+            if text_only and isinstance(value, str):
+                sample = mask_text(sample)
+            samples_truncated |= len(sample) > 80
+            samples.append(sample[:80])
         missing_count = int(series.isna().sum())
         row_count = len(df)
         columns.append(ColumnProfile(
@@ -167,5 +176,10 @@ def profile(
             cleaning_summary(logs)
             if cleaning_enabled
             else ["Cleaning disabled; raw values retained."]
+        ),
+        profile_notes=(
+            ["Sample values longer than 80 characters were truncated."]
+            if samples_truncated
+            else []
         ),
     )

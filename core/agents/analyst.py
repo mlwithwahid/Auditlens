@@ -9,7 +9,7 @@ import pandas as pd
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from core.cleaning import CleaningLog, clean_table
+from core.cleaning import CleaningLog, CleaningResult, clean_table
 from core.ingest import load_table, profile, save_working_copy
 from core.llm import FakeProvider, GeminiProvider, Provider
 from core.llm.client import (
@@ -208,16 +208,66 @@ class AnalystAgent:
         if not source.is_file():
             raise ValueError(f"Dataset path is not a file: {source}")
         dataset = load_table(source)
-        cleaning_logs: list[CleaningLog] = []
         if clean:
             with tempfile.TemporaryDirectory(prefix="auditlens-cleaning-") as work_dir:
                 cleaning = clean_table(dataset, "analyst", work_dir)
-            dataset = cleaning.dataframe
-            cleaning_logs = cleaning.logs
+                return self._run_dataset(
+                    source,
+                    question,
+                    cleaning.dataframe,
+                    cleaning.logs,
+                    cleaning.parquet_path,
+                    prompt,
+                    cleaning_enabled=True,
+                )
+        return self._run_dataset(
+            source,
+            question,
+            dataset,
+            [],
+            None,
+            prompt,
+            cleaning_enabled=False,
+        )
+
+    def run_cleaned(
+        self,
+        dataset_file: str | Path,
+        question: str,
+        cleaning: CleaningResult,
+    ) -> AnalystResult | RefusalResponse | ClarifyingQuestionResponse:
+        """Analyze a caller-cleaned dataset without repeating ingestion or cleaning."""
+        prompt = self._load_prompt()
+        if not question.strip():
+            raise ValueError("The analyst question must not be empty.")
+        source = Path(dataset_file).resolve(strict=True)
+        if not source.is_file():
+            raise ValueError(f"Dataset path is not a file: {source}")
+        return self._run_dataset(
+            source,
+            question,
+            cleaning.dataframe,
+            cleaning.logs,
+            cleaning.parquet_path,
+            prompt,
+            cleaning_enabled=True,
+        )
+
+    def _run_dataset(
+        self,
+        source: Path,
+        question: str,
+        dataset: pd.DataFrame,
+        cleaning_logs: list[CleaningLog],
+        working_copy: Path | None,
+        prompt: str,
+        *,
+        cleaning_enabled: bool,
+    ) -> AnalystResult | RefusalResponse | ClarifyingQuestionResponse:
         masked_profile = profile(
             dataset,
             cleaning_logs=cleaning_logs,
-            cleaning_enabled=clean,
+            cleaning_enabled=cleaning_enabled,
         ).model_dump(mode="json")
         payload = {
             "question": question,
@@ -261,7 +311,10 @@ class AnalystAgent:
                 continue
 
             try:
-                figures = self._run_in_sandbox(response.code, dataset)
+                figures = self._run_in_sandbox(
+                    response.code,
+                    working_copy if working_copy is not None else dataset,
+                )
             except AnalystOutputError as error:
                 last_error = str(error)
                 continue
@@ -278,15 +331,21 @@ class AnalystAgent:
         )
 
     @staticmethod
-    def _run_in_sandbox(code: str, dataset: pd.DataFrame) -> list[Figure]:
-        with tempfile.TemporaryDirectory(prefix="auditlens-analyst-data-") as data_dir_name:
-            working_copy = save_working_copy(dataset, "analyst", data_dir_name)
-            sandbox_code = (
-                "import pandas as pd\n"
-                "df = pd.read_parquet('/data/table.parquet')\n"
-                f"{code}"
-            )
+    def _run_in_sandbox(code: str, dataset: pd.DataFrame | Path) -> list[Figure]:
+        sandbox_code = (
+            "import pandas as pd\n"
+            "df = pd.read_parquet('/data/table.parquet')\n"
+            f"{code}"
+        )
+        if isinstance(dataset, Path):
+            working_copy = dataset.resolve(strict=True)
+            if not working_copy.is_file():
+                raise ValueError("Analyst working copy is not a file.")
             result = run_code(sandbox_code, working_copy.parent)
+        else:
+            with tempfile.TemporaryDirectory(prefix="auditlens-analyst-data-") as data_dir_name:
+                working_copy = save_working_copy(dataset, "analyst", data_dir_name)
+                result = run_code(sandbox_code, working_copy.parent)
 
         error = _sandbox_error(result)
         if error:

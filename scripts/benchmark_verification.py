@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from core.agents import Figure
-from core.ingest import mask_text
+from core.ingest import mask_structured_text
 from core.verify import LedgerEntry, ledger_from_cached_outcome
 
 CACHE_SCHEMA_VERSION = 1
@@ -20,16 +20,7 @@ CLAIM_STATUSES = (*VERIFICATION_STATUSES, "NOT_RUN")
 
 
 def _mask_json_text(value: Any) -> Any:
-    if isinstance(value, str):
-        return mask_text(value)
-    if isinstance(value, list):
-        return [_mask_json_text(item) for item in value]
-    if isinstance(value, dict):
-        return {
-            _mask_json_text(key): _mask_json_text(item)
-            for key, item in value.items()
-        }
-    return value
+    return mask_structured_text(value)
 
 
 def write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
@@ -90,6 +81,7 @@ def cache_key_metadata(
     clean_on: bool,
     verifier_model: str,
     cleaned_data_sha256: str,
+    profile_sha256: str,
 ) -> dict[str, object]:
     return {
         "dataset": dataset,
@@ -99,6 +91,7 @@ def cache_key_metadata(
         "clean_on": clean_on,
         "verifier_model": verifier_model,
         "cleaned_data_sha256": cleaned_data_sha256,
+        "profile_sha256": profile_sha256,
     }
 
 
@@ -206,6 +199,7 @@ def find_verifier_cache(
     cleaning_version: int | str,
     clean_on: bool,
     source_sha256: str,
+    profile_sha256: str | None = None,
     verifier_model: str | None = None,
 ) -> tuple[Path, dict[str, object]] | None:
     matches: list[tuple[Path, dict[str, object]]] = []
@@ -218,6 +212,8 @@ def find_verifier_cache(
         "cleaning_version": cleaning_version,
         "clean_on": clean_on,
     }
+    if profile_sha256 is not None:
+        expected["profile_sha256"] = profile_sha256
     for path in sorted(cache_directory.glob("*.json")):
         payload = read_verifier_cache(path)
         metadata = payload["key"]

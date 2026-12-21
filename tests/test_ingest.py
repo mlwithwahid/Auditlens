@@ -100,6 +100,25 @@ def test_pii_detection_and_masking():
     assert masked_aadhaar.endswith("5678")
 
 
+def test_profile_preserves_numeric_values_and_masks_text_phone_numbers():
+    df = pd.DataFrame({
+        "amount": [145454.9481, 2297200.8603],
+        "notes": ["Call 9876543210", "Another contact 9123456789"],
+        "numeric_phone": [9876543210, 9123456789],
+    })
+
+    result = profile(df)
+    amount = next(column for column in result.columns if column.name == "amount")
+    notes = next(column for column in result.columns if column.name == "notes")
+    numeric_phone = next(column for column in result.columns if column.name == "numeric_phone")
+
+    assert amount.samples == ["145454.9481", "2297200.8603"]
+    assert notes.samples == ["Call ***-***-****", "Another contact ***-***-****"]
+    assert numeric_phone.samples == ["9876543210", "9123456789"]
+    assert "numeric_phone" not in result.pii_columns
+    assert mask_text("145454.9481 2297200.8603") == "145454.9481 2297200.8603"
+
+
 def test_mask_text_preserves_unmasked_text_after_80_characters():
     text = "x" * 100 + " ada@example.com"
 
@@ -133,3 +152,4 @@ def test_profile_truncates_samples_to_80_characters():
     result = profile(df)
 
     assert len(result.columns[0].samples[0]) == 80
+    assert result.profile_notes == ["Sample values longer than 80 characters were truncated."]

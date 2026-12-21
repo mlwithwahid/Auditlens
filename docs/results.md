@@ -346,3 +346,9 @@
 - Files: 20261221T115000039658+0530-000001.json, 20261221T114853055509+0530-000001.json, 20261221T114750239552+0530-000001.json, 20261221T114637363367+0530-000001.json, 20261221T114403905960+0530-000001.json, 20261221T114123937656+0530-000001.json; confusion matrix: {'correct': {'VERIFIED': 23, 'MISMATCH': 0, 'UNVERIFIABLE': 0}, 'wrong': {'VERIFIED': 0, 'MISMATCH': 11, 'UNVERIFIABLE': 0}}; NOT_RUN questions: 26
 - Catch rate: 1.0; false-alarm rate: 0.0; unverifiable rate: 0.0
 - Cost: $0.01144370; cached claims: 24; latency/claim: 1.647s
+
+## 21-12-2026 - Combined verifier benchmark
+- Files: 20261221T115000039658+0530-000001.json, 20261221T114853055509+0530-000001.json, 20261221T114750239552+0530-000001.json, 20261221T114637363367+0530-000001.json, 20261221T114403905960+0530-000001.json, 20261221T114123937656+0530-000001.json; confusion matrix: {'correct': {'VERIFIED': 23, 'MISMATCH': 0, 'UNVERIFIABLE': 0}, 'wrong': {'VERIFIED': 0, 'MISMATCH': 11, 'UNVERIFIABLE': 0}}; no_figures questions: 26; NOT_RUN claims: 0; wrongly refused questions: 3
+- Claims total: 34; distinct claims: 19; repeats collapsed: 15; distinct confusion matrix: {'correct': {'VERIFIED': 10, 'MISMATCH': 0, 'UNVERIFIABLE': 0}, 'wrong': {'VERIFIED': 0, 'MISMATCH': 9, 'UNVERIFIABLE': 0}}
+- Catch rate: 1.0; false-alarm rate: 0.0; unverifiable rate: 0.0
+- Cost: $0.00000000; cached claims: 34; latency/claim: 0.002s

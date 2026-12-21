@@ -7,6 +7,7 @@ from .agent import (
     is_transient_verifier_error,
     ledger_from_cached_outcome,
     parse_verifier_reply,
+    verifier_fingerprints,
     verify,
     verify_detailed,
 )
@@ -69,4 +70,5 @@ __all__ = [
     "validate_sql",
     "verify",
     "verify_detailed",
+    "verifier_fingerprints",
 ]
