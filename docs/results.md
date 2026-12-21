@@ -352,3 +352,10 @@
 - Claims total: 34; distinct claims: 19; repeats collapsed: 15; distinct confusion matrix: {'correct': {'VERIFIED': 10, 'MISMATCH': 0, 'UNVERIFIABLE': 0}, 'wrong': {'VERIFIED': 0, 'MISMATCH': 9, 'UNVERIFIABLE': 0}}
 - Catch rate: 1.0; false-alarm rate: 0.0; unverifiable rate: 0.0
 - Cost: $0.00000000; cached claims: 34; latency/claim: 0.002s
+## 21-12-2026 - Benchmark summary (variant: clean)
+- Model: gemini-3.5-flash-lite; variant: clean; label: profile-fix-regression
+- Accuracy (all questions): 95.00%; excluding provider_error: 100.00% (provider_error count: 1); (19/20 questions); by category: aggregate 100.00%; ambiguous 100.00%; comparison 100.00%; distinct_count 100.00%; filtered_aggregate 100.00%; filtered_count 100.00%; group_by 100.00%; group_ratio 100.00%; lookup 100.00%; ratio 100.00%; time_trend 100.00%; top_k 100.00%; unanswerable 100.00%
+- Statuses (count/all questions, ids): Correct 19/20 (95.0%); ids: q002, q003, q004, q005, q006, q007, q008, q009, q010, h001, h002, h003, h004, h005, h006, h007, h008, h009, h010; Wrong-number 0/20 (0.0%); ids: none; Wrong-answer 0/20 (0.0%); ids: none; Wrongly-refused 0/20 (0.0%); ids: none; Invalid-output 0/20 (0.0%); ids: none; Sandbox-error 0/20 (0.0%); ids: none; Provider-error 1/20 (5.0%); ids: q001; Budget-stopped 0/20 (0.0%); ids: none
+- Total cost: $0.02529080; average latency: 9.6s; failed ids: q001
+- Attempts > 1: 0/20 (0.00%)
+
