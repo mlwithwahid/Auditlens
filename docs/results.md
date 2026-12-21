@@ -299,3 +299,45 @@
 - Added verifier cost: $0.00393520; added latency/question: 4.478s
 - Dangerous cells: wrong/VERIFIED=[]; correct/MISMATCH=[]
 - Text UNVERIFIABLE share: {'unverifiable': 0, 'total': 0, 'share': None}; multi-row UNVERIFIABLE share: {'unverifiable': 0, 'total': 0, 'share': None}
+## 21-12-2026 - Benchmark summary (variant: superstore_format_noise)
+- Model: gemini-3.5-flash-lite; variant: superstore_format_noise; label: vtest-noclean
+- Accuracy (all questions): 30.00%; excluding provider_error: 30.00% (provider_error count: 0); (3/10 questions); by category: aggregate 0.00%; distinct_count 100.00%; filtered_aggregate 0.00%; filtered_count 0.00%; group_by 0.00%; ratio 0.00%; time_trend 0.00%; top_k 100.00%; unanswerable 100.00%
+- Statuses (count/all questions, ids): Correct 3/10 (30.0%); ids: q005, q008, q010; Wrong-number 2/10 (20.0%); ids: q002, q004; Wrong-answer 0/10 (0.0%); ids: none; Wrongly-refused 0/10 (0.0%); ids: none; Invalid-output 1/10 (10.0%); ids: q006; Sandbox-error 4/10 (40.0%); ids: q001, q003, q007, q009; Provider-error 0/10 (0.0%); ids: none; Budget-stopped 0/10 (0.0%); ids: none
+- Total cost: $0.03237140; average latency: 17.2s; failed ids: q001, q002, q003, q004, q006, q007, q009
+- Attempts > 1: 8/10 (80.00%)
+
+## 21-12-2026 - Benchmark summary (variant: superstore_format_noise)
+- Model: gemini-3.5-flash-lite; variant: superstore_format_noise; label: vtest-noclean
+- Accuracy (all questions): 40.00%; excluding provider_error: 40.00% (provider_error count: 0); (4/10 questions); by category: aggregate 0.00%; distinct_count 100.00%; filtered_aggregate 0.00%; filtered_count 0.00%; group_by 100.00%; ratio 0.00%; time_trend 0.00%; top_k 100.00%; unanswerable 100.00%
+- Statuses (count/all questions, ids): Correct 4/10 (40.0%); ids: q002, q005, q008, q010; Wrong-number 1/10 (10.0%); ids: q004; Wrong-answer 0/10 (0.0%); ids: none; Wrongly-refused 0/10 (0.0%); ids: none; Invalid-output 0/10 (0.0%); ids: none; Sandbox-error 5/10 (50.0%); ids: q001, q003, q006, q007, q009; Provider-error 0/10 (0.0%); ids: none; Budget-stopped 0/10 (0.0%); ids: none
+- Total cost: $0.02966930; average latency: 16.0s; failed ids: q001, q003, q004, q006, q007, q009
+- Attempts > 1: 7/10 (70.00%)
+
+## 21-12-2026 - Benchmark summary (variant: superstore_format_noise)
+- Model: gemini-3.5-flash-lite; variant: superstore_format_noise; label: vtest-noclean
+- Accuracy (all questions): 20.00%; excluding provider_error: 20.00% (provider_error count: 0); (2/10 questions); by category: aggregate 0.00%; distinct_count 100.00%; filtered_aggregate 0.00%; filtered_count 0.00%; group_by 0.00%; ratio 0.00%; time_trend 0.00%; top_k 0.00%; unanswerable 100.00%
+- Statuses (count/all questions, ids): Correct 2/10 (20.0%); ids: q005, q010; Wrong-number 4/10 (40.0%); ids: q002, q003, q004, q007; Wrong-answer 0/10 (0.0%); ids: none; Wrongly-refused 0/10 (0.0%); ids: none; Invalid-output 1/10 (10.0%); ids: q006; Sandbox-error 3/10 (30.0%); ids: q001, q008, q009; Provider-error 0/10 (0.0%); ids: none; Budget-stopped 0/10 (0.0%); ids: none
+- Total cost: $0.02806470; average latency: 15.3s; failed ids: q001, q002, q003, q004, q006, q007, q008, q009
+- Attempts > 1: 6/10 (60.00%)
+
+## 21-12-2026 - Benchmark summary (variant: hr_format_noise)
+- Model: gemini-3.5-flash-lite; variant: hr_format_noise; label: vtest-noclean
+- Accuracy (all questions): 80.00%; excluding provider_error: 80.00% (provider_error count: 0); (8/10 questions); by category: aggregate 100.00%; ambiguous 100.00%; comparison 0.00%; filtered_aggregate 100.00%; filtered_count 100.00%; group_ratio 100.00%; lookup 100.00%; ratio 0.00%; top_k 100.00%; unanswerable 100.00%
+- Statuses (count/all questions, ids): Correct 8/10 (80.0%); ids: h001, h002, h004, h005, h006, h008, h009, h010; Wrong-number 1/10 (10.0%); ids: h003; Wrong-answer 0/10 (0.0%); ids: none; Wrongly-refused 1/10 (10.0%); ids: h007; Invalid-output 0/10 (0.0%); ids: none; Sandbox-error 0/10 (0.0%); ids: none; Provider-error 0/10 (0.0%); ids: none; Budget-stopped 0/10 (0.0%); ids: none
+- Total cost: $0.01413480; average latency: 6.6s; failed ids: h003, h007
+- Attempts > 1: 0/10 (0.00%)
+
+## 21-12-2026 - Benchmark summary (variant: hr_format_noise)
+- Model: gemini-3.5-flash-lite; variant: hr_format_noise; label: vtest-noclean
+- Accuracy (all questions): 80.00%; excluding provider_error: 80.00% (provider_error count: 0); (8/10 questions); by category: aggregate 100.00%; ambiguous 100.00%; comparison 0.00%; filtered_aggregate 100.00%; filtered_count 0.00%; group_ratio 100.00%; lookup 100.00%; ratio 100.00%; top_k 100.00%; unanswerable 100.00%
+- Statuses (count/all questions, ids): Correct 8/10 (80.0%); ids: h001, h002, h003, h004, h005, h008, h009, h010; Wrong-number 1/10 (10.0%); ids: h006; Wrong-answer 0/10 (0.0%); ids: none; Wrongly-refused 1/10 (10.0%); ids: h007; Invalid-output 0/10 (0.0%); ids: none; Sandbox-error 0/10 (0.0%); ids: none; Provider-error 0/10 (0.0%); ids: none; Budget-stopped 0/10 (0.0%); ids: none
+- Total cost: $0.01401480; average latency: 6.3s; failed ids: h006, h007
+- Attempts > 1: 0/10 (0.00%)
+
+## 21-12-2026 - Benchmark summary (variant: hr_format_noise)
+- Model: gemini-3.5-flash-lite; variant: hr_format_noise; label: vtest-noclean
+- Accuracy (all questions): 70.00%; excluding provider_error: 70.00% (provider_error count: 0); (7/10 questions); by category: aggregate 100.00%; ambiguous 100.00%; comparison 0.00%; filtered_aggregate 100.00%; filtered_count 0.00%; group_ratio 100.00%; lookup 100.00%; ratio 0.00%; top_k 100.00%; unanswerable 100.00%
+- Statuses (count/all questions, ids): Correct 7/10 (70.0%); ids: h001, h002, h004, h005, h008, h009, h010; Wrong-number 2/10 (20.0%); ids: h003, h006; Wrong-answer 0/10 (0.0%); ids: none; Wrongly-refused 1/10 (10.0%); ids: h007; Invalid-output 0/10 (0.0%); ids: none; Sandbox-error 0/10 (0.0%); ids: none; Provider-error 0/10 (0.0%); ids: none; Budget-stopped 0/10 (0.0%); ids: none
+- Total cost: $0.01394480; average latency: 6.7s; failed ids: h003, h006, h007
+- Attempts > 1: 0/10 (0.00%)
+
