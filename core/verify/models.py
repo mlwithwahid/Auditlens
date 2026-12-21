@@ -123,6 +123,7 @@ class LedgerEntry(BaseModel):
     cleaning_version: str = Field(min_length=1)
     verifier_model: str = Field(min_length=1)
     verifier_cost_usd: float = Field(ge=0)
+    verifier_latency_s: float = Field(ge=0)
 
 
 def load_rules(path: Path = DEFAULT_RULES_FILE) -> Rules:

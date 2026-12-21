@@ -1,9 +1,13 @@
 from .agent import (
     DEFAULT_PROMPT_FILE,
+    VerificationRun,
     VerifierAgent,
     VerifierOutputError,
+    cleaned_data_fingerprint,
+    ledger_from_cached_outcome,
     parse_verifier_reply,
     verify,
+    verify_detailed,
 )
 from .cleaning_flags import cleaning_flags_for_columns_used, pre_execution_gate
 from .comparator import compare_values
@@ -50,13 +54,17 @@ __all__ = [
     "VerifierReply",
     "VerifierAgent",
     "VerifierOutputError",
+    "VerificationRun",
     "build_ledger_entries",
+    "cleaned_data_fingerprint",
     "cleaning_flags_for_columns_used",
     "compare_values",
     "load_rules",
+    "ledger_from_cached_outcome",
     "pre_execution_gate",
     "parse_verifier_reply",
     "run_sql",
     "validate_sql",
     "verify",
+    "verify_detailed",
 ]

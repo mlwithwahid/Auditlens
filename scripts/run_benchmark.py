@@ -1,6 +1,7 @@
 """Run the analyst against the versioned benchmark questions."""
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -12,7 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from math import isfinite
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pandas as pd
@@ -24,10 +25,13 @@ from core.agents import (
     AnalystExecutionError,
     AnalystResult,
     ClarifyingQuestionResponse,
+    Figure,
     RefusalResponse,
 )
 from core.agents.analyst import DEFAULT_PROMPT_FILE
+from core.cleaning import CLEANING_VERSION as VERIFIER_CLEANING_VERSION
 from core.eval_scoring import ScoreOutcome, ScoreStatus, score_response
+from core.ingest import mask_text
 from core.llm.client import (
     DEFAULT_MODELS_FILE,
     DEFAULT_SPEND_FILE,
@@ -36,18 +40,49 @@ from core.llm.client import (
     load_api_key,
 )
 from core.llm.fake import FakeProvider
-from core.llm.gemini import MissingAPIKeyError
+from core.llm.gemini import (
+    GeminiProvider,
+    GeminiRateLimitError,
+    GeminiTimeoutError,
+    MissingAPIKeyError,
+)
 from core.llm.types import Completion, Provider
+from core.verify import (
+    VerificationRun,
+    cleaned_data_fingerprint,
+    ledger_from_cached_outcome,
+    verify_detailed,
+)
 from eval.ground_truth import (
     GROUND_TRUTH,
     GROUND_TRUTH_HR,
     load_hr,
     load_superstore,
 )
+from scripts.benchmark_verification import (
+    VERIFICATION_CACHE_DIRECTORY,
+    cache_key_metadata,
+    cache_path,
+    find_verifier_cache,
+    ledger_from_cache,
+    mutate_figure,
+    mutation_report,
+    question_status,
+    read_verifier_cache,
+    verification_metrics,
+    write_json_atomic,
+    write_verifier_cache,
+)
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 RESULTS_DIRECTORY = REPOSITORY_ROOT / "data" / "results"
 SUMMARY_FILE = REPOSITORY_ROOT / "docs" / "results.md"
+VERIFICATION_RESULTS_SCHEMA_VERSION = 2
+VERIFICATION_COST_LIMITS = {
+    "input_tokens_per_call": 15_000,
+    "output_tokens_per_call": 4_000,
+    "attempts_per_question": 3,
+}
 MESSY_DIRECTORY = REPOSITORY_ROOT / "data" / "messy"
 MESSY_MANIFEST_FILE = MESSY_DIRECTORY / "manifest.json"
 QUESTION_FILES = {
@@ -551,6 +586,36 @@ def _expected_value(
     return ground_truth(dataframe)
 
 
+def _relative_dataset_path(path: Path) -> str:
+    resolved = path.resolve()
+    try:
+        relative = resolved.relative_to(REPOSITORY_ROOT.resolve())
+    except ValueError:
+        return f"test-fixtures/{path.name}"
+    return relative.as_posix()
+
+
+def _safe_repository_reference(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(REPOSITORY_ROOT.resolve()).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _mask_record_text(value: Any) -> Any:
+    if isinstance(value, str):
+        return mask_text(value)
+    if isinstance(value, list):
+        return [_mask_record_text(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _mask_record_text(item) for key, item in value.items()}
+    return value
+
+
 def _is_sandbox_failure(error: BaseException) -> bool:
     message = str(error)
     return (
@@ -580,11 +645,20 @@ def _make_record(
     final_error: str | None = None,
     refusal_message: str | None = None,
     clarifying_question: str | None = None,
+    figures: Sequence[Figure] = (),
 ) -> dict[str, object]:
-    return {
+    record: dict[str, object] = {
+        "results_schema_version": VERIFICATION_RESULTS_SCHEMA_VERSION,
         "id": case.question_id,
         "dataset": case.dataset,
         "variant": case.variant,
+        "dataset_path": _relative_dataset_path(case.raw_file),
+        "dataset_sha256": _sha256_file(case.raw_file),
+        "question_text": str(case.question["question"]),
+        "figures": [
+            {"label": figure.label, "value": figure.value, "unit": figure.unit}
+            for figure in figures
+        ],
         "category": case.question["category"],
         "status": status,
         "got": got,
@@ -602,6 +676,7 @@ def _make_record(
         "refusal_message": refusal_message,
         "clarifying_question": clarifying_question,
     }
+    return _mask_record_text(record)
 
 
 def _last_attempt_error(error: AnalystExecutionError) -> str:
@@ -719,6 +794,7 @@ def _run_case(
         final_error=final_error,
         refusal_message=refusal_message,
         clarifying_question=clarifying_question,
+        figures=response.figures if isinstance(response, AnalystResult) else (),
     )
 
 
@@ -989,7 +1065,11 @@ def _failure_results_path(
     if results_directory is None:
         results_directory = RESULTS_DIRECTORY
     if results_file.casefold() == "latest":
-        paths = list(results_directory.glob("*.json"))
+        paths = [
+            path
+            for path in results_directory.glob("*.json")
+            if not path.name.endswith((".verification.json", ".mutation.json"))
+        ]
         if not paths:
             raise FileNotFoundError(f"No saved benchmark results found in {results_directory}.")
         return max(paths, key=lambda path: path.stat().st_mtime)
@@ -1060,7 +1140,11 @@ def _should_record_summary(
 def _compare_results(results_directory: Path | None = None) -> None:
     if results_directory is None:
         results_directory = RESULTS_DIRECTORY
-    files = sorted(results_directory.glob("*.json"))
+    files = sorted(
+        path
+        for path in results_directory.glob("*.json")
+        if not path.name.endswith((".verification.json", ".mutation.json"))
+    )
     if not files:
         print(f"No saved benchmark results found in {results_directory}.")
         return
@@ -1328,6 +1412,7 @@ def _retry_provider_errors(
     )
     merged_payload.update({
         "created_at": datetime.now().astimezone().isoformat(),
+        "results_schema_version": VERIFICATION_RESULTS_SCHEMA_VERSION,
         "cleaning_version": CLEANING_VERSION,
         "dry_run": False,
         "clean_on": clean_on,
@@ -1340,7 +1425,7 @@ def _retry_provider_errors(
         "provider_error_count": sum(
             record.get("status") == "provider_error" for record in merged_records
         ),
-        "retry_of": str(source_path),
+        "retry_of": _safe_repository_reference(source_path),
         "results": merged_records,
         "summary": _summarize(merged_records),
     })
@@ -1522,11 +1607,12 @@ def _run_benchmark_once(
         )
         result_payload = {
             "created_at": datetime.now().astimezone().isoformat(),
+            "results_schema_version": VERIFICATION_RESULTS_SCHEMA_VERSION,
             "cleaning_version": CLEANING_VERSION,
             "dataset": dataset,
             "variant": selected_variant,
             "model": selected_model,
-            "label": (
+            "label": mask_text(
                 (label or ("dry-run" if dry_run else "unlabeled"))
                 .replace("\r", " ")
                 .replace("\n", " ")
@@ -1664,6 +1750,730 @@ def run_benchmark(
     return result_paths[-1]
 
 
+def _benchmark_results_path(
+    results_file: str,
+    results_directory: Path | None = None,
+) -> Path:
+    directory = results_directory or RESULTS_DIRECTORY
+    if results_file.casefold() == "latest":
+        paths = [
+            path
+            for path in directory.glob("*.json")
+            if not path.name.endswith((".verification.json", ".mutation.json"))
+        ]
+        if not paths:
+            raise FileNotFoundError(f"No saved benchmark results found in {directory}.")
+        return max(paths, key=lambda path: path.stat().st_mtime)
+    path = Path(results_file)
+    if not path.is_file() and not path.is_absolute():
+        path = directory / path
+    if not path.is_file():
+        raise FileNotFoundError(f"Benchmark results file not found: {path}")
+    return path
+
+
+def _read_benchmark_results(
+    results_file: str,
+    results_directory: Path | None = None,
+) -> tuple[Path, dict[str, Any], list[dict[str, object]]]:
+    path = _benchmark_results_path(results_file, results_directory)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid JSON in benchmark result {path}.") from error
+    if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+        raise ValueError(f"Benchmark result has no results list: {path}")
+    records = payload["results"]
+    if any(
+        not isinstance(record, dict)
+        or not isinstance(record.get("id"), str)
+        or not isinstance(record.get("status"), str)
+        for record in records
+    ):
+        raise ValueError(f"Invalid question record in benchmark result {path}.")
+    return path, payload, records
+
+
+def _record_dataset_file(record: Mapping[str, object]) -> Path:
+    value = record.get("dataset_path")
+    if (
+        not isinstance(value, str)
+        or "\\" in value
+        or ":" in value
+    ):
+        raise ValueError(f"Result {record.get('id')} has no safe relative dataset_path.")
+    relative = PurePosixPath(value)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError(f"Result {record.get('id')} has an unsafe dataset_path.")
+    path = REPOSITORY_ROOT.joinpath(*relative.parts).resolve(strict=True)
+    try:
+        path.relative_to(REPOSITORY_ROOT.resolve())
+    except ValueError as error:
+        raise ValueError(
+            f"Result {record.get('id')} dataset_path escapes the repository."
+        ) from error
+    if not path.is_file():
+        raise ValueError(f"Result {record.get('id')} dataset_path is not a file.")
+    return path
+
+
+class _SpacedVerifierProvider:
+    """Apply a minimum delay between verifier API calls and track provider usage."""
+
+    def __init__(
+        self,
+        delegate: Provider,
+        model: str,
+        *,
+        delay_s: float,
+        sleep: Callable[[float], None],
+        free_mode: bool,
+    ) -> None:
+        self.delegate = delegate
+        self.model = model
+        self.delay_s = delay_s
+        self.sleep = sleep
+        self.free_mode = free_mode
+        self.last_call_finished: float | None = None
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.cost_usd = 0.0
+
+    def complete(self, messages: list[dict[str, str]], model: str) -> Completion:
+        if self.last_call_finished is not None and self.delay_s:
+            elapsed = time.perf_counter() - self.last_call_finished
+            if elapsed < self.delay_s:
+                self.sleep(self.delay_s - elapsed)
+        try:
+            completion = self.delegate.complete(messages, model)
+        finally:
+            self.last_call_finished = time.perf_counter()
+        self.input_tokens += completion.input_tokens
+        self.output_tokens += completion.output_tokens
+        if not self.free_mode:
+            self.cost_usd += calculate_cost(
+                self.model,
+                completion.input_tokens,
+                completion.output_tokens,
+                DEFAULT_MODELS_FILE,
+            )
+        return completion
+
+
+def _is_verifier_network_error(error: Exception) -> bool:
+    if isinstance(error, (ConnectionError, TimeoutError, GeminiTimeoutError, GeminiRateLimitError)):
+        return True
+    if isinstance(error, APIError):
+        code = getattr(error, "code", None)
+        return isinstance(code, int) and (code == 429 or code >= 500)
+    return type(error).__module__.startswith(("httpx", "httpx2"))
+
+
+def _estimate_verifier_cost(
+    question_count: int,
+    model_config: Mapping[str, object],
+) -> float:
+    input_price = model_config.get("input_per_million")
+    output_price = model_config.get("output_per_million")
+    if (
+        not isinstance(input_price, (int, float))
+        or isinstance(input_price, bool)
+        or not isfinite(input_price)
+        or input_price < 0
+        or not isinstance(output_price, (int, float))
+        or isinstance(output_price, bool)
+        or not isfinite(output_price)
+        or output_price < 0
+    ):
+        raise BenchmarkPreflightError("Preflight failed: verifier model pricing is invalid.")
+    return question_count * VERIFICATION_COST_LIMITS["attempts_per_question"] * (
+        VERIFICATION_COST_LIMITS["input_tokens_per_call"] * float(input_price)
+        + VERIFICATION_COST_LIMITS["output_tokens_per_call"] * float(output_price)
+    ) / 1_000_000
+
+
+def _verification_summary_markdown(
+    metrics: Mapping[str, object],
+    *,
+    date_text: str,
+    results_file: str,
+    verifier_model: str,
+) -> str:
+    matrix = metrics["confusion_matrix"]
+    dangerous = metrics["dangerous_cells"]
+    if not isinstance(matrix, dict) or not isinstance(dangerous, dict):
+        raise ValueError("Verification metrics are incomplete.")
+    results_file = mask_text(results_file)
+    verifier_model = mask_text(verifier_model)
+    return (
+        f"\n## {date_text} - Verifier benchmark summary ({results_file})\n"
+        f"- Verifier model: {verifier_model}; confusion matrix: {matrix}\n"
+        f"- Catch rate on wrong answers: {metrics['catch_rate_on_wrong']}; "
+        f"false-alarm rate on correct answers: {metrics['false_alarm_rate_on_correct']}; "
+        f"unverifiable rate: {metrics['unverifiable_rate']}\n"
+        f"- Added verifier cost: ${float(metrics['added_cost_usd']):.8f}; "
+        f"added latency/question: {float(metrics['added_latency_s_per_question']):.3f}s\n"
+        f"- Dangerous cells: wrong/VERIFIED={dangerous['wrong_marked_verified']}; "
+        f"correct/MISMATCH={dangerous['correct_marked_mismatch']}\n"
+        f"- Text UNVERIFIABLE share: {metrics['text_unverifiable']}; "
+        f"multi-row UNVERIFIABLE share: {metrics['multirow_unverifiable']}\n"
+    )
+
+
+def _invoke_verifier(
+    *,
+    dataset_file: Path,
+    question: str,
+    figures: Sequence[Figure],
+    analyst_code: str,
+    question_id: str,
+    verifier_model: str,
+    provider: Provider,
+    client_directory: Path,
+) -> VerificationRun:
+    return verify_detailed(
+        dataset_file,
+        question,
+        figures,
+        analyst_code=analyst_code,
+        question_id=question_id,
+        verifier_model=verifier_model,
+        provider=provider,
+        prompt_file=DEFAULT_PROMPT_FILE,
+        models_file=DEFAULT_MODELS_FILE,
+        cache_dir=client_directory / "responses",
+        spend_file=client_directory / "spend.json",
+    )
+
+
+def _verify_results(
+    results_file: str,
+    *,
+    dry_run: bool = False,
+    verifier_model: str | None = None,
+    results_directory: Path | None = None,
+    cache_directory: Path | None = None,
+    summary_file: Path | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Path:
+    source_path, payload, records = _read_benchmark_results(results_file, results_directory)
+    cache_dir = cache_directory or (REPOSITORY_ROOT / VERIFICATION_CACHE_DIRECTORY)
+    output_path = source_path.with_name(f"{source_path.stem}.verification.json")
+    skipped: list[dict[str, object]] = []
+    legacy_count = 0
+    no_figure_count = 0
+    eligible: list[dict[str, object]] = []
+
+    for record in records:
+        if record.get("results_schema_version") != VERIFICATION_RESULTS_SCHEMA_VERSION:
+            legacy_count += 1
+            old_figures = record.get("figures")
+            first_value = record.get("got")
+            if (
+                isinstance(old_figures, list)
+                and old_figures
+                and isinstance(old_figures[0], dict)
+            ):
+                first_value = old_figures[0].get("value")
+            skipped.append({
+                "id": str(record.get("id", "unknown")),
+                "reason": "legacy_limited_first_figure_unit_unknown",
+                "limited_figure": {
+                    "label": "legacy_first_figure",
+                    "value": first_value,
+                    "unit": None,
+                },
+            })
+            continue
+        figures = record.get("figures")
+        if not isinstance(figures, list):
+            no_figure_count += 1
+            skipped.append({
+                "id": str(record.get("id", "unknown")),
+                "reason": "no_figures",
+            })
+            continue
+        if not figures:
+            no_figure_count += 1
+            skipped.append({
+                "id": str(record.get("id", "unknown")),
+                "reason": "no_figures",
+            })
+            continue
+        if not all(isinstance(figure, dict) for figure in figures):
+            raise ValueError(f"Result {record.get('id')} has invalid figure records.")
+        eligible.append(record)
+
+    print(
+        f"Verifier skips: {legacy_count} legacy limited record(s) "
+        f"(first figure only; unit unknown), {no_figure_count} record(s) without figures."
+    )
+    run_cleaning_version = payload.get("cleaning_version", "legacy")
+    clean_on = payload.get("clean_on", False)
+    if eligible and (
+        not isinstance(run_cleaning_version, (str, int))
+        or isinstance(run_cleaning_version, bool)
+        or not isinstance(clean_on, bool)
+    ):
+        raise ValueError("Benchmark results must include cleaning_version and clean_on.")
+
+    models = _load_models(DEFAULT_MODELS_FILE)
+    selected_model = verifier_model or (
+        "fake-small" if dry_run else _default_model(models)
+    )
+    model_config = models.get(selected_model)
+    if model_config is None:
+        raise BenchmarkPreflightError(
+            f"Preflight failed: verifier model {selected_model!r} is not in models.yaml."
+        )
+    provider_name = model_config.get("provider")
+    if provider_name not in {"fake", "gemini"}:
+        raise BenchmarkPreflightError(
+            f"Preflight failed: unsupported verifier provider for {selected_model!r}."
+        )
+
+    prepared: list[dict[str, object]] = []
+    missing_keys: set[str] = set()
+    for record in eligible:
+        dataset_file = _record_dataset_file(record)
+        source_hash = record.get("dataset_sha256")
+        if not isinstance(source_hash, str) or _sha256_file(dataset_file) != source_hash:
+            raise ValueError(
+                f"Dataset hash does not match the saved record for question {record['id']}."
+            )
+        data_hash = cleaned_data_fingerprint(dataset_file)
+        metadata = cache_key_metadata(
+            dataset=str(record.get("dataset")),
+            variant=str(record.get("variant")),
+            question_id=str(record.get("id")),
+            cleaning_version=run_cleaning_version,
+            clean_on=clean_on,
+            verifier_model=selected_model,
+            cleaned_data_sha256=data_hash,
+        )
+        target_cache = cache_path(cache_dir, metadata)
+        cached: dict[str, object] | None = None
+        if target_cache.is_file():
+            candidate = read_verifier_cache(target_cache, metadata)
+            if candidate.get("source_sha256") == source_hash:
+                cached = candidate
+        if cached is None:
+            missing_keys.add(str(metadata["question_id"]))
+        prepared.append({
+            "record": record,
+            "dataset_file": dataset_file,
+            "source_sha256": source_hash,
+            "cleaned_data_sha256": data_hash,
+            "metadata": metadata,
+            "cache": cached,
+        })
+
+    simulated = dry_run or provider_name == "fake"
+    estimate = (
+        0.0
+        if simulated
+        else _estimate_verifier_cost(len(missing_keys), model_config)
+    )
+    try:
+        max_spend = float(os.getenv("MAX_SPEND_USD", "5"))
+    except ValueError as error:
+        print(
+            f"Verifier preflight: model={selected_model}, uncached_questions="
+            f"{len(missing_keys)}, estimate=${estimate:.8f}, MAX_SPEND_USD=invalid."
+        )
+        raise BenchmarkPreflightError(
+            "Preflight failed: MAX_SPEND_USD must be a finite non-negative number."
+        ) from error
+    print(
+        f"Verifier preflight: model={selected_model}, uncached_questions="
+        f"{len(missing_keys)}, worst-case estimate=${estimate:.8f}, "
+        f"MAX_SPEND_USD=${max_spend:.8f}."
+    )
+    if not isfinite(max_spend) or max_spend < 0:
+        raise BenchmarkPreflightError(
+            "Preflight failed: MAX_SPEND_USD must be a finite non-negative number."
+        )
+    if estimate > max_spend:
+        raise BenchmarkPreflightError(
+            f"Preflight refused to start: verifier estimate (${estimate:.8f}) "
+            f"exceeds MAX_SPEND_USD (${max_spend:.8f})."
+        )
+    if (
+        missing_keys
+        and not dry_run
+        and provider_name == "gemini"
+        and not os.getenv("GEMINI_API_KEY")
+    ):
+        raise BenchmarkPreflightError(
+            "GEMINI_API_KEY is missing from the process environment; .env is not read."
+        )
+
+    spaced_provider: _SpacedVerifierProvider | None = None
+    if missing_keys:
+        delegate: Provider
+        if dry_run or provider_name == "fake":
+            delegate = FakeProvider()
+        else:
+            delegate = GeminiProvider(
+                api_key_loader=lambda: os.getenv("GEMINI_API_KEY"),
+                models_file=DEFAULT_MODELS_FILE,
+            )
+        spaced_provider = _SpacedVerifierProvider(
+            delegate,
+            selected_model,
+            delay_s=0 if simulated else 4,
+            sleep=sleep,
+            free_mode=simulated,
+        )
+
+    verification_questions: list[dict[str, object]] = []
+    for item in prepared:
+        record = item["record"]
+        if not isinstance(record, dict):
+            raise ValueError("Invalid prepared result record.")
+        figures = [Figure.model_validate(figure) for figure in record["figures"]]
+        question_id = str(record["id"])
+        generated_code = record.get("generated_code")
+        if not isinstance(generated_code, str):
+            raise ValueError(f"Result {question_id} has no generated analyst code.")
+        question_text = record.get("question_text")
+        if not isinstance(question_text, str) or not question_text.strip():
+            raise ValueError(f"Result {question_id} has no question_text.")
+        started = time.perf_counter()
+        cached = item["cache"]
+        added_cost = 0.0
+        cache_hit = isinstance(cached, dict)
+        cached_outcome: dict[str, object] | None = None
+        provider_cost_before = spaced_provider.cost_usd if spaced_provider else 0.0
+        if cache_hit:
+            cached_outcome = cached
+            ledger = ledger_from_cache(cached, record, figures=figures)
+        else:
+            if spaced_provider is None:
+                raise RuntimeError("Verifier provider was not initialized.")
+            try:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(
+                    prefix="client-",
+                    dir=cache_dir,
+                ) as client_temp:
+                    outcome = _invoke_verifier(
+                        dataset_file=item["dataset_file"],
+                        question=question_text,
+                        figures=figures,
+                        analyst_code=generated_code,
+                        question_id=question_id,
+                        verifier_model=selected_model,
+                        provider=spaced_provider,
+                        client_directory=Path(client_temp),
+                    )
+                if outcome.cleaned_data_sha256 != item["cleaned_data_sha256"]:
+                    raise ValueError(
+                        f"Dataset changed during verification for question {question_id}."
+                    )
+                ledger = outcome.ledger
+                if not simulated:
+                    added_cost = outcome.verifier_cost_usd
+                if not dry_run:
+                    row_count = len(outcome.rows) if outcome.rows is not None else None
+                    is_multirow = row_count is not None and row_count > 1
+                    write_verifier_cache(
+                        cache_dir,
+                        item["metadata"],
+                        source_sha256=str(item["source_sha256"]),
+                        verifier_sql=outcome.verifier_sql,
+                        columns=outcome.columns,
+                        rows=None if is_multirow else outcome.rows,
+                        row_count=row_count,
+                        failure_reason=(
+                            "list answers not supported yet"
+                            if is_multirow
+                            else outcome.failure_reason
+                        ),
+                        cleaning_log=outcome.cleaning_log,
+                        verifier_cleaning_version=VERIFIER_CLEANING_VERSION,
+                        verifier_cost_usd=(
+                            0.0 if simulated else outcome.verifier_cost_usd
+                        ),
+                        input_tokens=outcome.input_tokens,
+                        output_tokens=outcome.output_tokens,
+                        verifier_latency_s=outcome.verifier_latency_s,
+                    )
+                cached_outcome = {
+                    "rows": outcome.rows,
+                    "multirow": bool(outcome.rows and len(outcome.rows) > 1),
+                }
+            except Exception as error:
+                if not _is_verifier_network_error(error):
+                    raise
+                reason = (
+                    f"Verifier network error ({type(error).__name__}): "
+                    f"{mask_text(str(error))[:200]}"
+                )
+                ledger = ledger_from_cached_outcome(
+                    question_id,
+                    figures,
+                    generated_code,
+                    columns=None,
+                    rows=None,
+                    verifier_sql=None,
+                    failure_reason=reason,
+                    cleaning_version=VERIFIER_CLEANING_VERSION,
+                    verifier_model=selected_model,
+                    verifier_cost_usd=spaced_provider.cost_usd - provider_cost_before,
+                    verifier_latency_s=time.perf_counter() - started,
+                )
+                if not simulated:
+                    added_cost = spaced_provider.cost_usd - provider_cost_before
+        added_latency = time.perf_counter() - started
+        if simulated:
+            ledger = [
+                entry.model_copy(update={"verifier_cost_usd": 0.0})
+                for entry in ledger
+            ]
+        ledger_payload = [entry.model_dump(mode="json") for entry in ledger]
+        verification_questions.append({
+            "id": question_id,
+            "dataset": record.get("dataset"),
+            "variant": record.get("variant"),
+            "analyst_status": record.get("status"),
+            "figures": record["figures"],
+            "question_text": question_text,
+            "ledger": ledger_payload,
+            "question_verification_status": question_status(ledger_payload),
+            "cache_hit": cache_hit,
+            "cache_key": cache_key_metadata(
+                dataset=str(record.get("dataset")),
+                variant=str(record.get("variant")),
+                question_id=question_id,
+                cleaning_version=run_cleaning_version,
+                clean_on=clean_on,
+                verifier_model=selected_model,
+                cleaned_data_sha256=str(item["cleaned_data_sha256"]),
+            ),
+            "added_cost_usd": added_cost,
+            "added_latency_s": added_latency,
+            "multirow": bool(
+                cached_outcome
+                and (
+                    cached_outcome.get("multirow") is True
+                    or (
+                        isinstance(cached_outcome.get("rows"), list)
+                        and len(cached_outcome["rows"]) > 1
+                    )
+                )
+            ),
+        })
+
+    metrics = verification_metrics(verification_questions)
+    verification_payload: dict[str, object] = {
+        "verification_schema_version": 1,
+        "created_at": datetime.now().astimezone().isoformat(),
+        "source_results_file": source_path.name,
+        "verifier_model": selected_model,
+        "dry_run": dry_run,
+        "results_schema_version": payload.get("results_schema_version"),
+        "processed_question_count": len(verification_questions),
+        "skipped_legacy_count": legacy_count,
+        "skipped_no_figure_count": no_figure_count,
+        "skipped": skipped,
+        "results": verification_questions,
+        "metrics": metrics,
+    }
+    write_json_atomic(output_path, verification_payload)
+    print(
+        f"Verification saved to {output_path}. "
+        f"Question-level confusion: {metrics['confusion_matrix']}"
+    )
+    print(
+        f"Catch rate (wrong): {metrics['catch_rate_on_wrong']}; "
+        f"false-alarm rate (correct): {metrics['false_alarm_rate_on_correct']}; "
+        f"unverifiable rate: {metrics['unverifiable_rate']}"
+    )
+    print(
+        f"Added verifier cost: ${float(metrics['added_cost_usd']):.8f}; "
+        f"latency/question: {float(metrics['added_latency_s_per_question']):.3f}s"
+    )
+    print(
+        f"Text UNVERIFIABLE share: {metrics['text_unverifiable']}; "
+        f"multi-row UNVERIFIABLE share: {metrics['multirow_unverifiable']}"
+    )
+    print(f"Per-figure statuses: {metrics['per_figure_statuses']}")
+    print(f"Dangerous cells: {metrics['dangerous_cells']}")
+    is_full_real = (
+        not dry_run
+        and provider_name == "gemini"
+        and payload.get("run_kind") == "full"
+        and payload.get("complete") is True
+    )
+    if is_full_real:
+        summary_target = summary_file or SUMMARY_FILE
+        summary_target.parent.mkdir(parents=True, exist_ok=True)
+        with summary_target.open("a", encoding="utf-8") as destination:
+            destination.write(_verification_summary_markdown(
+                metrics,
+                date_text=datetime.now().strftime("%d-%m-%Y"),
+                results_file=source_path.name,
+                verifier_model=selected_model,
+            ))
+    return output_path
+
+
+def _mutate_results(
+    results_file: str,
+    *,
+    verifier_model: str | None = None,
+    results_directory: Path | None = None,
+    cache_directory: Path | None = None,
+) -> Path:
+    source_path, payload, records = _read_benchmark_results(results_file, results_directory)
+    cache_dir = cache_directory or (REPOSITORY_ROOT / VERIFICATION_CACHE_DIRECTORY)
+    output_path = source_path.with_name(f"{source_path.stem}.mutation.json")
+
+    mutations: list[dict[str, object]] = []
+    missing_cache_ids: list[str] = []
+    not_mutable: dict[str, int] = defaultdict(int)
+    for record in records:
+        if record.get("status") != "correct":
+            continue
+        figures_data = record.get("figures")
+        if not isinstance(figures_data, list) or not figures_data:
+            not_mutable["legacy_or_no_figures"] += 1
+            continue
+        question_id = str(record.get("id", "unknown"))
+        source_hash = record.get("dataset_sha256")
+        if not isinstance(source_hash, str):
+            raise ValueError(f"Result {question_id} has no saved dataset hash.")
+        clean_version = payload.get("cleaning_version")
+        clean_on = payload.get("clean_on")
+        dataset = record.get("dataset")
+        variant = record.get("variant")
+        if (
+            not isinstance(clean_version, (int, str))
+            or isinstance(clean_version, bool)
+            or not isinstance(clean_on, bool)
+            or not isinstance(dataset, str)
+            or not isinstance(variant, str)
+        ):
+            raise ValueError(f"Result {question_id} lacks cache-key metadata.")
+        found = find_verifier_cache(
+            cache_dir,
+            dataset=dataset,
+            variant=variant,
+            question_id=question_id,
+            cleaning_version=clean_version,
+            clean_on=clean_on,
+            source_sha256=source_hash,
+            verifier_model=verifier_model,
+        )
+        if found is None:
+            missing_cache_ids.append(question_id)
+            continue
+        _, cached = found
+        figures = [Figure.model_validate(figure) for figure in figures_data]
+        original_ledger = ledger_from_cache(cached, record, figures=figures)
+        code = record.get("generated_code")
+        if not isinstance(code, str):
+            raise ValueError(f"Result {question_id} has no generated analyst code.")
+        dataset_text_pool: list[str] = []
+        for candidate in records:
+            if (
+                candidate.get("status") != "correct"
+                or candidate.get("dataset") != dataset
+                or candidate.get("id") == question_id
+            ):
+                continue
+            other_figures = candidate.get("figures")
+            if not isinstance(other_figures, list):
+                continue
+            dataset_text_pool.extend(
+                mask_text(other["value"])
+                for other in other_figures
+                if isinstance(other, dict) and isinstance(other.get("value"), str)
+            )
+        for index, figure_data in enumerate(figures_data):
+            if not isinstance(figure_data, dict):
+                raise ValueError(f"Result {question_id} has an invalid figure.")
+            corrupted, corruption_type = mutate_figure(figure_data, dataset_text_pool)
+            if corruption_type is None or corrupted is None:
+                value = figure_data.get("value")
+                category = (
+                    "text_swap"
+                    if isinstance(value, str)
+                    else "unknown_numeric_unit"
+                )
+                not_mutable[category] += 1
+                continue
+            corrupted_figures = [
+                figure.model_copy(
+                    update={"value": corrupted} if position == index else {}
+                )
+                for position, figure in enumerate(figures)
+            ]
+            metadata = cached.get("key")
+            if not isinstance(metadata, dict):
+                raise ValueError("Verifier cache is missing its key metadata.")
+            verifier_cleaning_version = cached.get("verifier_cleaning_version")
+            if not isinstance(verifier_cleaning_version, str):
+                verifier_cleaning_version = VERIFIER_CLEANING_VERSION
+            cost = float(cached.get("verifier_cost_usd", 0.0))
+            latency = float(cached.get("verifier_latency_s", 0.0))
+            mutated_ledger = ledger_from_cached_outcome(
+                question_id,
+                corrupted_figures,
+                code,
+                columns=cached.get("columns")
+                if isinstance(cached.get("columns"), list)
+                else None,
+                rows=cached.get("rows")
+                if isinstance(cached.get("rows"), list)
+                else None,
+                verifier_sql=cached.get("verifier_sql")
+                if isinstance(cached.get("verifier_sql"), str)
+                else None,
+                failure_reason=cached.get("failure_reason")
+                if isinstance(cached.get("failure_reason"), str)
+                else None,
+                cleaning_version=verifier_cleaning_version,
+                verifier_model=str(metadata.get("verifier_model")),
+                verifier_cost_usd=cost,
+                verifier_latency_s=latency,
+            )
+            mutations.append({
+                "question_id": question_id,
+                "claim_index": index,
+                "label": figure_data.get("label"),
+                "corruption_type": corruption_type,
+                "original_value": figure_data.get("value"),
+                "corrupted_value": corrupted,
+                "status": mutated_ledger[index].status,
+                "reason": mutated_ledger[index].reason,
+                "original_status": original_ledger[index].status,
+            })
+
+    report = mutation_report(mutations, missing_cache_ids, not_mutable)
+    mutation_payload = {
+        "mutation_schema_version": 1,
+        "created_at": datetime.now().astimezone().isoformat(),
+        "source_results_file": source_path.name,
+        "verifier_model_filter": verifier_model,
+        "cache_only": True,
+        "cache_requirement": (
+            "A matching keyed verifier cache record with the saved source SHA-256, "
+            "variant, question id, cleaning version, clean_on, verifier model, "
+            "cleaned-data hash, SQL result columns, and result rows."
+        ),
+        "metrics": report,
+    }
+    write_json_atomic(output_path, mutation_payload)
+    print(
+        f"Mutation report saved to {output_path}; cache-missing questions: "
+        f"{report['cache_missing_question_ids']}; corruption catch rates: "
+        f"{report['corruption_types']}; comparator leaks: {report['comparator_leaks']}"
+    )
+    return output_path
+
+
 def _parse_limit(value: str) -> int:
     try:
         limit = int(value)
@@ -1708,6 +2518,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--retry-provider-errors",
         metavar="RESULTS_FILE",
     )
+    report_options.add_argument("--verify", metavar="RESULTS_FILE_OR_LATEST")
+    report_options.add_argument("--mutate", metavar="RESULTS_FILE_OR_LATEST")
     parser.add_argument("--limit", type=_parse_limit)
     parser.add_argument(
         "--repeat",
@@ -1723,6 +2535,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable deterministic cleaning before profiling and analysis.",
     )
     parser.add_argument("--model")
+    parser.add_argument("--verifier-model")
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--label")
     parser.add_argument("--record", action="store_true")
@@ -1731,6 +2544,33 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.verify:
+        try:
+            _verify_results(
+                args.verify,
+                dry_run=args.dry_run,
+                verifier_model=args.verifier_model,
+            )
+        except BenchmarkPreflightError as error:
+            print(str(error), file=sys.stderr)
+            return 2
+        except SpendLimitError as error:
+            print(f"Verification failed: {error}", file=sys.stderr)
+            return 2
+        except (ValueError, FileNotFoundError, OSError) as error:
+            print(f"Verification failed: {error}", file=sys.stderr)
+            return 1
+        return 0
+    if args.mutate:
+        try:
+            _mutate_results(
+                args.mutate,
+                verifier_model=args.verifier_model,
+            )
+        except (ValueError, FileNotFoundError, OSError) as error:
+            print(f"Mutation report failed: {error}", file=sys.stderr)
+            return 1
+        return 0
     if args.retry_provider_errors:
         try:
             _retry_provider_errors(args.retry_provider_errors)

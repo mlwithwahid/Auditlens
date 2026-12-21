@@ -5,6 +5,7 @@ import pandas as pd
 from core.ingest import (
     detect_pii_columns,
     load_table,
+    mask_text,
     mask_value,
     profile,
     save_working_copy,
@@ -97,6 +98,17 @@ def test_pii_detection_and_masking():
     assert masked_phone == "***-***-****"
     assert "1234" not in masked_pan
     assert masked_aadhaar.endswith("5678")
+
+
+def test_mask_text_preserves_unmasked_text_after_80_characters():
+    text = "x" * 100 + " ada@example.com"
+
+    masked = mask_text(text)
+
+    assert len(masked) == len(text)
+    assert masked.startswith("x" * 100)
+    assert "ada@example.com" not in masked
+    assert mask_value(text) == "x" * 80
 
 
 def test_profile_masks_samples_and_flags_injection_text():

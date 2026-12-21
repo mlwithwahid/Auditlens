@@ -1,14 +1,17 @@
 """Generate independent verifier SQL and build claim-ledger entries."""
 
+import hashlib
 import json
 import tempfile
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
 from pydantic import ValidationError
 
 from core.agents import Figure
-from core.cleaning import CLEANING_VERSION, clean_table
+from core.cleaning import CLEANING_VERSION, CleaningResult, clean_table
 from core.ingest import load_table, profile
 from core.llm import (
     Completion,
@@ -43,9 +46,18 @@ MAX_MODEL_CALLS = 3
 class VerifierOutputError(ValueError):
     """Raised when a verifier response is not valid JSON matching its schema."""
 
-    def __init__(self, message: str, *, cost_usd: float = 0.0) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        cost_usd: float = 0.0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+    ) -> None:
         super().__init__(message)
         self.cost_usd = cost_usd
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
 
 
 def _schema_error(error: ValidationError) -> str:
@@ -132,7 +144,10 @@ class VerifierAgent:
             messages.append({"role": "user", "content": retry_error})
         return messages
 
-    def request(self, messages: list[dict[str, str]]) -> tuple[VerifierReply, float]:
+    def request(
+        self,
+        messages: list[dict[str, str]],
+    ) -> tuple[VerifierReply, float, int, int]:
         completion: Completion = self.client.chat(
             messages,
             self.verifier_model,
@@ -144,8 +159,63 @@ class VerifierAgent:
             raise VerifierOutputError(
                 str(error),
                 cost_usd=completion.cost_usd,
+                input_tokens=completion.input_tokens,
+                output_tokens=completion.output_tokens,
             ) from error
-        return reply, completion.cost_usd
+        return (
+            reply,
+            completion.cost_usd,
+            completion.input_tokens,
+            completion.output_tokens,
+        )
+
+
+@dataclass(frozen=True)
+class VerificationRun:
+    ledger: list[LedgerEntry]
+    verifier_sql: str | None
+    columns: list[str] | None
+    rows: list[list[object]] | None
+    failure_reason: str | None
+    cleaned_data_sha256: str
+    cleaning_log: list[dict[str, object]]
+    verifier_model: str
+    verifier_cost_usd: float
+    input_tokens: int
+    output_tokens: int
+    verifier_latency_s: float
+
+
+def _cleaned_fingerprint(
+    cleaning: CleaningResult,
+) -> tuple[str, list[dict[str, object]]]:
+    parquet_path = cleaning.parquet_path
+    cleaning_log = [
+        entry.model_dump(mode="json")
+        for entry in cleaning.logs
+    ]
+    fingerprint = hashlib.sha256()
+    fingerprint.update(parquet_path.read_bytes())
+    fingerprint.update(b"\0")
+    fingerprint.update(json.dumps(
+        cleaning_log,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8"))
+    return fingerprint.hexdigest(), cleaning_log
+
+
+def cleaned_data_fingerprint(dataset_path: str | Path) -> str:
+    """Hash the verifier-cleaned Parquet and its cleaning log without saving either."""
+    source = Path(dataset_path).resolve(strict=True)
+    if not source.is_file():
+        raise ValueError(f"Dataset path is not a file: {source}")
+    dataset = load_table(source)
+    with tempfile.TemporaryDirectory(prefix="auditlens-verifier-fingerprint-") as work_dir:
+        cleaning = clean_table(dataset, "verifier", work_dir)
+        fingerprint, _ = _cleaned_fingerprint(cleaning)
+    return fingerprint
 
 
 def _unverifiable_comparison(
@@ -242,6 +312,7 @@ def _final_ledger(
     cleaning_version: str,
     verifier_model: str,
     verifier_cost_usd: float,
+    verifier_latency_s: float,
 ) -> list[LedgerEntry]:
     return build_ledger_entries(
         question_id,
@@ -251,10 +322,50 @@ def _final_ledger(
         cleaning_version=cleaning_version,
         verifier_model=verifier_model,
         verifier_cost_usd=verifier_cost_usd,
+        verifier_latency_s=verifier_latency_s,
     )
 
 
-def verify(
+def ledger_from_cached_outcome(
+    question_id: str,
+    analyst_figures: Sequence[Figure],
+    analyst_code: str,
+    *,
+    columns: list[str] | None,
+    rows: list[list[object]] | None,
+    verifier_sql: str | None,
+    failure_reason: str | None,
+    cleaning_version: str,
+    verifier_model: str,
+    verifier_cost_usd: float,
+    verifier_latency_s: float,
+) -> list[LedgerEntry]:
+    """Rebuild claim comparisons from cached SQL output without a model call."""
+    figures = list(analyst_figures)
+    if not figures:
+        raise ValueError("At least one analyst figure is required for verification.")
+    if failure_reason:
+        comparison = _unverifiable_comparison(figures, failure_reason, verifier_sql=verifier_sql)
+    else:
+        comparison = _comparison_from_outcome(
+            SQLRunOutcome(columns=columns, rows=rows),
+            figures,
+            load_rules(),
+            verifier_sql or "",
+        )
+    return _final_ledger(
+        question_id,
+        figures,
+        analyst_code,
+        comparison,
+        cleaning_version=cleaning_version,
+        verifier_model=verifier_model,
+        verifier_cost_usd=verifier_cost_usd,
+        verifier_latency_s=verifier_latency_s,
+    )
+
+
+def verify_detailed(
     dataset_path: str | Path,
     question: str,
     analyst_figures: Sequence[Figure],
@@ -267,8 +378,9 @@ def verify(
     models_file: Path = DEFAULT_MODELS_FILE,
     cache_dir: Path = DEFAULT_CACHE_DIR,
     spend_file: Path = DEFAULT_SPEND_FILE,
-) -> list[LedgerEntry]:
-    """Verify analyst figures without sending analyst output or code to the verifier."""
+) -> VerificationRun:
+    """Verify figures and return the SQL outcome without sending analyst output or code."""
+    started = time.perf_counter()
     if not question.strip():
         raise ValueError("The verifier question must not be empty.")
     if not question_id.strip():
@@ -291,6 +403,12 @@ def verify(
     )
     rules = load_rules()
     total_cost = 0.0
+    input_tokens = 0
+    output_tokens = 0
+    verifier_sql: str | None = None
+    columns: list[str] | None = None
+    rows: list[list[object]] | None = None
+    failure_reason: str | None = None
     invalid_retries = 0
     execution_retries = 0
     retry_error: str | None = None
@@ -305,6 +423,7 @@ def verify(
         profile_payload = dataset_profile.model_dump(mode="json")
         cleaning_summary = profile_payload.pop("cleaning_summary")
         parquet_path = cleaning.parquet_path
+        cleaned_data_sha256, cleaning_log = _cleaned_fingerprint(cleaning)
         original_messages = verifier.messages(
             question,
             profile_payload,
@@ -316,10 +435,16 @@ def verify(
             if retry_error:
                 messages.append({"role": "user", "content": retry_error})
             try:
-                reply, call_cost = verifier.request(messages)
+                reply, call_cost, call_input_tokens, call_output_tokens = (
+                    verifier.request(messages)
+                )
                 total_cost += call_cost
+                input_tokens += call_input_tokens
+                output_tokens += call_output_tokens
             except VerifierOutputError as error:
                 total_cost += error.cost_usd
+                input_tokens += error.input_tokens
+                output_tokens += error.output_tokens
                 if (
                     invalid_retries < MAX_INVALID_OUTPUT_RETRIES
                     and call_number < MAX_MODEL_CALLS
@@ -331,13 +456,18 @@ def verify(
                     figures,
                     f"Verifier response remained invalid after one retry: {error}",
                 )
+                failure_reason = comparison.results[0].reason
                 break
 
             if isinstance(reply, (UnverifiableReply, RefusalReply)):
                 comparison = _unverifiable_comparison(figures, reply.reason)
+                failure_reason = reply.reason
                 break
 
+            verifier_sql = reply.sql
             outcome = run_sql(reply.sql, parquet_path, cleaning.logs)
+            columns = outcome.columns
+            rows = outcome.rows
             if outcome.execution_error:
                 if (
                     execution_retries < MAX_EXECUTION_RETRIES
@@ -353,6 +483,7 @@ def verify(
                     outcome.execution_error,
                     verifier_sql=reply.sql,
                 )
+                failure_reason = outcome.execution_error
                 break
 
             comparison = _comparison_from_outcome(
@@ -361,14 +492,20 @@ def verify(
                 rules,
                 reply.sql,
             )
+            if outcome.rejection is not None:
+                failure_reason = outcome.rejection.reason
+            elif outcome.failure_reason:
+                failure_reason = outcome.failure_reason
             break
         else:
             comparison = _unverifiable_comparison(
                 figures,
                 "Verifier exhausted its three-call limit without a usable result.",
             )
+            failure_reason = comparison.results[0].reason
 
-        return _final_ledger(
+        latency_s = time.perf_counter() - started
+        ledger = _final_ledger(
             question_id,
             figures,
             analyst_code,
@@ -376,4 +513,49 @@ def verify(
             cleaning_version=CLEANING_VERSION,
             verifier_model=verifier.verifier_model,
             verifier_cost_usd=total_cost,
+            verifier_latency_s=latency_s,
         )
+        return VerificationRun(
+            ledger=ledger,
+            verifier_sql=verifier_sql,
+            columns=columns,
+            rows=rows,
+            failure_reason=failure_reason,
+            cleaned_data_sha256=cleaned_data_sha256,
+            cleaning_log=cleaning_log,
+            verifier_model=verifier.verifier_model,
+            verifier_cost_usd=total_cost,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            verifier_latency_s=latency_s,
+        )
+
+
+def verify(
+    dataset_path: str | Path,
+    question: str,
+    analyst_figures: Sequence[Figure],
+    *,
+    analyst_code: str,
+    question_id: str,
+    verifier_model: str | None = None,
+    provider: Provider | None = None,
+    prompt_file: Path = DEFAULT_PROMPT_FILE,
+    models_file: Path = DEFAULT_MODELS_FILE,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    spend_file: Path = DEFAULT_SPEND_FILE,
+) -> list[LedgerEntry]:
+    """Verify analyst figures without sending analyst output or code to the verifier."""
+    return verify_detailed(
+        dataset_path,
+        question,
+        analyst_figures,
+        analyst_code=analyst_code,
+        question_id=question_id,
+        verifier_model=verifier_model,
+        provider=provider,
+        prompt_file=prompt_file,
+        models_file=models_file,
+        cache_dir=cache_dir,
+        spend_file=spend_file,
+    ).ledger

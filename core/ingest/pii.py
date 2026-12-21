@@ -13,6 +13,11 @@ AADHAAR_PATTERN = re.compile(r"(?<!\d)[2-9]\d{11}(?!\d)")
 
 def mask_value(value: str) -> str:
     """Mask PII and cap a value at 80 characters for safe profiling."""
+    return mask_text(value)[:80]
+
+
+def mask_text(value: str) -> str:
+    """Mask recognized PII without truncating persisted text."""
     masked = EMAIL_PATTERN.sub(lambda match: _mask_email(match.group(0)), value)
     masked = INDIAN_PHONE_PATTERN.sub("***-***-****", masked)
     masked = PAN_PATTERN.sub(
@@ -20,7 +25,7 @@ def mask_value(value: str) -> str:
         masked,
     )
     masked = AADHAAR_PATTERN.sub(lambda match: "*" * 8 + match.group(0)[-4:], masked)
-    return masked[:80]
+    return masked
 
 
 def _mask_email(email: str) -> str:

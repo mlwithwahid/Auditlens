@@ -122,3 +122,8 @@
 - Changed: verifier agent and fixed SQL runner, ledger metadata, cleaning version, and FakeProvider/Docker tests
 - Tests: pytest -q 227 passed (Docker); ruff check . passed
 - Left open: --verifier-model CLI deferred; list answers unsupported by design
+
+## 20-12-2026 - verifier benchmark integration
+- Changed: benchmark schema/CLI/cache/mutation, detailed verifier outcomes and per-claim latency, PII-safe text persistence, focused tests, and this log
+- Tests: pytest -q 248 passed; ruff check . passed
+- Left open: multi-row result values are omitted from cache to avoid saving dataset rows; mutation reports those claims as UNVERIFIABLE

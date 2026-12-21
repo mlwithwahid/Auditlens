@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -6,10 +7,18 @@ import pytest
 import yaml
 
 from core.agents import ClarifyingQuestionResponse, Figure, RefusalResponse
+from core.llm.fake import FakeProvider
 from core.llm.gemini import GeminiRateLimitError, GeminiTimeoutError, MissingAPIKeyError
 from core.llm.types import Completion
+from core.verify import cleaned_data_fingerprint
 from eval.ground_truth import GROUND_TRUTH, GROUND_TRUTH_HR
 from scripts import run_benchmark
+from scripts.benchmark_verification import (
+    cache_key_metadata,
+    cache_path,
+    mutate_figure,
+    write_verifier_cache,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -43,6 +52,90 @@ def _question(question_id):
         "answerable": True,
         "match_type": "exact_int",
     }
+
+
+def _saved_verification_fixture(tmp_path, monkeypatch, records):
+    root = tmp_path / "repo"
+    dataset_file = root / "data" / "raw" / "sample.csv"
+    dataset_file.parent.mkdir(parents=True)
+    dataset_file.write_text("value,name\n10,North\n", encoding="utf-8")
+    results_dir = root / "data" / "results"
+    results_dir.mkdir(parents=True)
+    cache_dir = root / "data" / "cache" / "verifier"
+    prompt_file = tmp_path / "verifier_system.txt"
+    prompt_file.write_text("Test verifier prompt", encoding="utf-8")
+    monkeypatch.setattr(run_benchmark, "REPOSITORY_ROOT", root)
+    monkeypatch.setattr(run_benchmark, "DEFAULT_PROMPT_FILE", prompt_file)
+    monkeypatch.setattr(run_benchmark, "RESULTS_DIRECTORY", results_dir)
+    result_file = results_dir / "run.json"
+    records = [
+        {
+            "results_schema_version": 2,
+            "id": record.get("id", "q001"),
+            "dataset": record.get("dataset", "superstore"),
+            "variant": record.get("variant", "clean"),
+            "dataset_path": "data/raw/sample.csv",
+            "dataset_sha256": hashlib.sha256(dataset_file.read_bytes()).hexdigest(),
+            "question_text": record.get("question_text", "Count values."),
+            "figures": record.get(
+                "figures",
+                [{"label": "count", "value": 10, "unit": "count"}],
+            ),
+            "category": "aggregate",
+            "status": record.get("status", "correct"),
+            "got": record.get("got", 10),
+            "expected": record.get("expected", 10),
+            "generated_code": record.get("generated_code", "PRIVATE_CODE_MARKER"),
+        }
+        for record in records
+    ]
+    result_file.write_text(json.dumps({
+        "results_schema_version": 2,
+        "cleaning_version": 3,
+        "clean_on": True,
+        "run_kind": "partial",
+        "complete": False,
+        "dry_run": False,
+        "results": records,
+    }), encoding="utf-8")
+    return root, dataset_file, results_dir, cache_dir, result_file, records
+
+
+def _write_cached_sql_result(
+    dataset_file,
+    cache_dir,
+    record,
+    *,
+    columns=("result",),
+    rows=((10,),),
+    model="fake-small",
+    failure_reason=None,
+):
+    metadata = cache_key_metadata(
+        dataset=record["dataset"],
+        variant=record["variant"],
+        question_id=record["id"],
+        cleaning_version=3,
+        clean_on=True,
+        verifier_model=model,
+        cleaned_data_sha256=cleaned_data_fingerprint(dataset_file),
+    )
+    return write_verifier_cache(
+        cache_dir,
+        metadata,
+        source_sha256=record["dataset_sha256"],
+        verifier_sql="SELECT SUM(value) AS result FROM data",
+        columns=list(columns) if columns is not None else None,
+        rows=[list(row) for row in rows] if rows is not None else None,
+        row_count=len(rows) if rows is not None else None,
+        failure_reason=failure_reason,
+        cleaning_log=[],
+        verifier_cleaning_version="v3",
+        verifier_cost_usd=0.0001,
+        input_tokens=10,
+        output_tokens=5,
+        verifier_latency_s=0.25,
+    )
 
 
 def _configure_dry_run(monkeypatch, tmp_path, questions):
@@ -113,6 +206,23 @@ def test_cli_accepts_all_requested_options():
         "older-run.json",
     ])
     assert retry_args.retry_provider_errors == "older-run.json"
+    verify_args = run_benchmark.build_parser().parse_args([
+        "--verify",
+        "latest",
+        "--dry-run",
+        "--verifier-model",
+        "fake-small",
+    ])
+    assert verify_args.verify == "latest"
+    assert verify_args.dry_run
+    assert verify_args.verifier_model == "fake-small"
+    mutate_args = run_benchmark.build_parser().parse_args([
+        "--mutate",
+        "saved.json",
+        "--verifier-model",
+        "fake-small",
+    ])
+    assert mutate_args.mutate == "saved.json"
 
 
 def test_summary_uses_all_questions_for_status_rates_and_normalizes_latency(capsys):
@@ -492,6 +602,509 @@ def test_record_includes_generated_code_assumptions_and_first_figure(
     assert record["extra_figures"]
     assert record["generated_code"] == code
     assert record["assumptions"] == ["All rows are included."]
+    assert record["results_schema_version"] == 2
+    assert record["question_text"] == "Count the rows"
+    assert record["dataset_path"] == "test-fixtures/synthetic.csv"
+    assert not Path(record["dataset_path"]).is_absolute()
+    assert len(record["figures"]) == 2
+    assert record["figures"] == [
+        {"label": "count", "value": 1, "unit": "count"},
+        {"label": "extra", "value": 2, "unit": "count"},
+    ]
+    assert len(record["dataset_sha256"]) == 64
+
+
+def test_verification_cache_reuses_fake_provider_outcome_and_keeps_analyst_private(
+    monkeypatch, tmp_path
+):
+    _, _, results_dir, cache_dir, result_file, _ = _saved_verification_fixture(
+        tmp_path,
+        monkeypatch,
+        [{
+            "figures": [{"label": "count", "value": 987654321, "unit": "count"}],
+        }],
+    )
+    original_results = result_file.read_bytes()
+    fake = FakeProvider()
+    fake.messages_seen = []
+
+    def complete(messages, model):
+        fake.messages_seen.append(messages)
+        return FakeProvider.complete(fake, messages, model)
+
+    fake.complete = complete
+    monkeypatch.setattr(run_benchmark, "FakeProvider", lambda: fake)
+
+    output_path = run_benchmark._verify_results(
+        result_file.name,
+        verifier_model="fake-small",
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+    )
+    first_calls = fake.calls
+    verification = json.loads(output_path.read_text(encoding="utf-8"))
+    cached_files = list(cache_dir.glob("*.json"))
+    cache_payload = json.loads(cached_files[0].read_text(encoding="utf-8"))
+
+    assert first_calls > 0
+    assert verification["results"][0]["ledger"][0]["status"] == "UNVERIFIABLE"
+    assert cache_payload["key"]["cleaned_data_sha256"]
+    assert cache_payload["source_sha256"]
+    assert cache_payload["input_tokens"] > 0
+    assert cache_payload["output_tokens"] > 0
+    assert cache_payload["key"]["verifier_model"] == "fake-small"
+    assert cache_payload["verifier_model"] == "fake-small"
+    assert cache_payload["verifier_latency_s"] >= 0
+    assert verification["results"][0]["ledger"][0]["verifier_latency_s"] >= 0
+    assert verification["results"][0]["added_latency_s"] > 0
+    assert all(
+        "PRIVATE_CODE_MARKER" not in message["content"]
+        and "987654321" not in message["content"]
+        for call in fake.messages_seen
+        for message in call
+    )
+
+    rerun_path = run_benchmark._verify_results(
+        result_file.name,
+        verifier_model="fake-small",
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+    )
+    rerun = json.loads(rerun_path.read_text(encoding="utf-8"))
+
+    assert fake.calls == first_calls
+    assert rerun["results"][0]["cache_hit"]
+    assert rerun["metrics"]["added_cost_usd"] == 0
+    assert result_file.read_bytes() == original_results
+
+
+def test_verify_skips_legacy_and_no_figure_records_with_counts(
+    monkeypatch, tmp_path, capsys
+):
+    _, _, results_dir, cache_dir, result_file, _ = _saved_verification_fixture(
+        tmp_path,
+        monkeypatch,
+        [
+            {"id": "old", "figures": None, "got": 17},
+            {"id": "refusal", "figures": [], "status": "wrongly_refused"},
+            {"id": "provider", "figures": [], "status": "provider_error"},
+        ],
+    )
+    # Older schemas preserve only a first value and do not have a known unit.
+    records = json.loads(result_file.read_text(encoding="utf-8"))["results"]
+    records[0]["results_schema_version"] = 1
+    records[0]["figures"] = [
+        {"label": "old_count", "value": 17},
+        {"label": "old_extra", "value": 18},
+    ]
+    result_file.write_text(json.dumps({
+        "results_schema_version": 1,
+        "cleaning_version": 3,
+        "clean_on": True,
+        "results": records,
+    }), encoding="utf-8")
+    monkeypatch.setattr(
+        run_benchmark,
+        "verify_detailed",
+        lambda *_args, **_kwargs: pytest.fail("Skipped records must not be verified."),
+    )
+
+    output_path = run_benchmark._verify_results(
+        result_file.name,
+        dry_run=True,
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+    )
+    output = capsys.readouterr().out
+    report = json.loads(output_path.read_text(encoding="utf-8"))
+
+    assert "1 legacy limited record(s)" in output
+    assert "2 record(s) without figures" in output
+    assert report["skipped_legacy_count"] == 1
+    assert report["skipped_no_figure_count"] == 2
+    assert report["skipped"][0]["limited_figure"] == {
+        "label": "legacy_first_figure",
+        "value": 17,
+        "unit": None,
+    }
+    assert run_benchmark._benchmark_results_path("latest", results_dir) == result_file
+
+
+def test_wrong_answer_marked_verified_is_reported_as_dangerous(
+    monkeypatch, tmp_path
+):
+    _, dataset_file, results_dir, cache_dir, result_file, records = (
+        _saved_verification_fixture(
+            tmp_path,
+            monkeypatch,
+            [{"id": "known-failure", "status": "wrong_number", "got": 10, "expected": 12}],
+        )
+    )
+    _write_cached_sql_result(dataset_file, cache_dir, records[0])
+
+    output_path = run_benchmark._verify_results(
+        result_file.name,
+        verifier_model="fake-small",
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+    )
+    metrics = json.loads(output_path.read_text(encoding="utf-8"))["metrics"]
+
+    assert metrics["confusion_matrix"]["wrong"]["VERIFIED"] == 1
+    assert metrics["dangerous_cells"]["wrong_marked_verified"] == ["known-failure"]
+
+
+def test_correct_answer_marked_mismatch_is_a_dangerous_false_alarm(
+    monkeypatch, tmp_path
+):
+    _, dataset_file, results_dir, cache_dir, result_file, records = (
+        _saved_verification_fixture(tmp_path, monkeypatch, [{}])
+    )
+    _write_cached_sql_result(
+        dataset_file,
+        cache_dir,
+        records[0],
+        rows=((9,),),
+    )
+
+    output_path = run_benchmark._verify_results(
+        result_file.name,
+        verifier_model="fake-small",
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+    )
+    metrics = json.loads(output_path.read_text(encoding="utf-8"))["metrics"]
+
+    assert metrics["confusion_matrix"]["correct"]["MISMATCH"] == 1
+    assert metrics["false_alarm_rate_on_correct"] == 1.0
+    assert metrics["dangerous_cells"]["correct_marked_mismatch"] == ["q001"]
+
+
+def test_verifier_figure_count_mismatch_is_unverifiable(monkeypatch, tmp_path):
+    _, dataset_file, results_dir, cache_dir, result_file, records = (
+        _saved_verification_fixture(tmp_path, monkeypatch, [{}])
+    )
+    _write_cached_sql_result(
+        dataset_file,
+        cache_dir,
+        records[0],
+        columns=("first", "second"),
+        rows=((10, 11),),
+    )
+
+    output_path = run_benchmark._verify_results(
+        result_file.name,
+        verifier_model="fake-small",
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+    )
+    report = json.loads(output_path.read_text(encoding="utf-8"))["results"][0]
+
+    assert report["ledger"][0]["status"] == "UNVERIFIABLE"
+    assert "column count" in report["ledger"][0]["reason"]
+
+
+def test_multirow_results_are_counted_but_dataset_rows_are_not_cached(
+    monkeypatch, tmp_path
+):
+    _, dataset_file, results_dir, cache_dir, result_file, records = (
+        _saved_verification_fixture(
+            tmp_path,
+            monkeypatch,
+            [{
+                "figures": [{"label": "region", "value": "North", "unit": "text"}],
+            }],
+        )
+    )
+    cache_file = _write_cached_sql_result(
+        dataset_file,
+        cache_dir,
+        records[0],
+        columns=("result",),
+        rows=((10,), (11,)),
+    )
+
+    output_path = run_benchmark._verify_results(
+        result_file.name,
+        verifier_model="fake-small",
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+    )
+    cache_payload = json.loads(cache_file.read_text(encoding="utf-8"))
+    metrics = json.loads(output_path.read_text(encoding="utf-8"))["metrics"]
+
+    assert cache_payload["multirow"]
+    assert cache_payload["row_count"] == 2
+    assert cache_payload["rows"] is None
+    assert metrics["multirow_unverifiable"] == {
+        "unverifiable": 1,
+        "total": 1,
+        "share": 1.0,
+    }
+    assert metrics["text_unverifiable"]["share"] == 1.0
+
+
+def test_verifier_network_error_becomes_unverifiable_with_reason(
+    monkeypatch, tmp_path
+):
+    _, _, results_dir, cache_dir, result_file, _ = _saved_verification_fixture(
+        tmp_path, monkeypatch, [{}]
+    )
+
+    def network_error(**_kwargs):
+        raise ConnectionError("network disconnected")
+
+    monkeypatch.setattr(run_benchmark, "_invoke_verifier", network_error)
+    output_path = run_benchmark._verify_results(
+        result_file.name,
+        verifier_model="fake-small",
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+    )
+    claim = json.loads(output_path.read_text(encoding="utf-8"))["results"][0]["ledger"][0]
+
+    assert claim["status"] == "UNVERIFIABLE"
+    assert "Verifier network error" in claim["reason"]
+    assert not list(cache_dir.glob("*.json"))
+
+
+def test_mutation_uses_cached_sql_and_catches_off_by_one_without_dataset_access(
+    monkeypatch, tmp_path
+):
+    _, dataset_file, results_dir, cache_dir, result_file, records = (
+        _saved_verification_fixture(tmp_path, monkeypatch, [{}])
+    )
+    original_results = result_file.read_bytes()
+    _write_cached_sql_result(dataset_file, cache_dir, records[0])
+    monkeypatch.setattr(
+        run_benchmark,
+        "_record_dataset_file",
+        lambda *_args, **_kwargs: pytest.fail("Mutation must use cache only."),
+    )
+    monkeypatch.setattr(
+        run_benchmark,
+        "verify_detailed",
+        lambda *_args, **_kwargs: pytest.fail("Mutation must not call a model."),
+    )
+
+    output_path = run_benchmark._mutate_results(
+        result_file.name,
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+    )
+    metrics = json.loads(output_path.read_text(encoding="utf-8"))["metrics"]
+
+    assert metrics["corruption_types"]["whole_number_plus_1"]["caught"] == 1
+    assert metrics["corruption_types"]["whole_number_plus_1"]["catch_rate"] == 1.0
+    assert metrics["comparator_leaks"] == []
+    assert result_file.read_bytes() == original_results
+
+
+def test_mutation_reports_missing_cache_without_model_call(monkeypatch, tmp_path):
+    _, _, results_dir, cache_dir, result_file, _ = _saved_verification_fixture(
+        tmp_path, monkeypatch, [{}]
+    )
+    monkeypatch.setattr(
+        run_benchmark,
+        "verify_detailed",
+        lambda *_args, **_kwargs: pytest.fail("Mutation must not call the verifier."),
+    )
+
+    output_path = run_benchmark._mutate_results(
+        result_file.name,
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+    )
+    report = json.loads(output_path.read_text(encoding="utf-8"))
+
+    assert report["cache_only"]
+    assert report["metrics"]["cache_missing_question_ids"] == ["q001"]
+    assert "cleaned-data hash" in report["cache_requirement"]
+
+
+@pytest.mark.parametrize(
+    ("figure", "pool", "corruption_type", "expected"),
+    [
+        ({"value": 4, "unit": "count"}, [], "whole_number_plus_1", 5),
+        ({"value": 100.0, "unit": "USD"}, [], "money_plus_2_percent", 102.0),
+        ({"value": 12.5, "unit": "percent"}, [], "percent_plus_1_point", 13.5),
+        ({"value": "North", "unit": "text"}, ["South"], "text_swap", "South"),
+    ],
+)
+def test_mutation_corrupts_each_supported_figure_type(
+    figure, pool, corruption_type, expected
+):
+    corrupted, actual_type = mutate_figure(figure, pool)
+
+    assert actual_type == corruption_type
+    assert corrupted == expected
+
+
+def test_mutation_text_swap_requires_a_distinct_saved_answer():
+    corrupted, corruption_type = mutate_figure(
+        {"value": " North ", "unit": "text"},
+        ["north", "South"],
+    )
+
+    assert corruption_type == "text_swap"
+    assert corrupted == "South"
+
+
+def test_verification_cache_hashes_and_gitignored_paths(tmp_path):
+    metadata = cache_key_metadata(
+        dataset="superstore",
+        variant="clean",
+        question_id="q001",
+        cleaning_version=3,
+        clean_on=True,
+        verifier_model="fake-small",
+        cleaned_data_sha256="a" * 64,
+    )
+    cache_file = cache_path(tmp_path, metadata)
+    encoded_metadata = json.dumps(
+        metadata,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+
+    assert cache_file.name == f"{hashlib.sha256(encoded_metadata).hexdigest()}.json"
+    for relative_path in (
+        Path("data/results/test.verification.json"),
+        Path("data/results/test.mutation.json"),
+        Path("data/cache/verifier") / cache_file.name,
+    ):
+        result = run_benchmark.subprocess.run(
+            ["git", "check-ignore", "--quiet", str(relative_path)],
+            cwd=ROOT,
+            check=False,
+        )
+        assert result.returncode == 0, f"{relative_path} must be covered by .gitignore"
+
+
+def test_verify_refuses_over_budget_before_provider_call(monkeypatch, tmp_path, capsys):
+    _, _, results_dir, cache_dir, result_file, _ = _saved_verification_fixture(
+        tmp_path, monkeypatch, [{}]
+    )
+    monkeypatch.setenv("MAX_SPEND_USD", "0")
+    monkeypatch.setattr(
+        run_benchmark,
+        "_invoke_verifier",
+        lambda **_kwargs: pytest.fail("Budget preflight must precede provider calls."),
+    )
+
+    with pytest.raises(run_benchmark.BenchmarkPreflightError, match="exceeds MAX_SPEND_USD"):
+        run_benchmark._verify_results(
+            result_file.name,
+            verifier_model="gemini-3.5-flash-lite",
+            results_directory=results_dir,
+            cache_directory=cache_dir,
+        )
+
+    assert "worst-case estimate=" in capsys.readouterr().out
+
+
+def test_spaced_verifier_provider_waits_four_seconds_between_calls():
+    fake = FakeProvider()
+    delays = []
+    provider = run_benchmark._SpacedVerifierProvider(
+        fake,
+        "fake-small",
+        delay_s=4,
+        sleep=delays.append,
+        free_mode=True,
+    )
+
+    provider.complete([], "fake-small")
+    provider.complete([], "fake-small")
+
+    assert len(delays) == 1
+    assert delays[0] >= 3.9
+
+
+def test_dry_run_uses_fake_provider_and_writes_no_verifier_spend_or_cache(
+    monkeypatch, tmp_path
+):
+    _, _, results_dir, cache_dir, result_file, _ = _saved_verification_fixture(
+        tmp_path, monkeypatch, [{}]
+    )
+    fake = FakeProvider()
+    monkeypatch.setattr(run_benchmark, "FakeProvider", lambda: fake)
+
+    output_path = run_benchmark._verify_results(
+        result_file.name,
+        dry_run=True,
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+    )
+    report = json.loads(output_path.read_text(encoding="utf-8"))
+
+    assert fake.calls > 0
+    assert report["dry_run"]
+    assert report["metrics"]["added_cost_usd"] == 0
+    assert not list(cache_dir.rglob("spend.json"))
+    assert not list(cache_dir.glob("*.json"))
+
+
+def test_api_spacing_is_shared_across_questions(monkeypatch, tmp_path):
+    _, _, results_dir, cache_dir, result_file, _ = _saved_verification_fixture(
+        tmp_path,
+        monkeypatch,
+        [{"id": "q001"}, {"id": "q002"}],
+    )
+    delays = []
+    fake = FakeProvider()
+    monkeypatch.setattr(
+        run_benchmark,
+        "GeminiProvider",
+        lambda **_kwargs: fake,
+    )
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-used")
+
+    run_benchmark._verify_results(
+        result_file.name,
+        verifier_model="gemini-3.5-flash-lite",
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+        sleep=delays.append,
+    )
+
+    assert len(delays) == 3
+    assert all(delay >= 3.9 for delay in delays)
+
+
+def test_main_routes_verify_and_mutate_options(monkeypatch, tmp_path):
+    results = []
+    mutations = []
+    monkeypatch.setattr(
+        run_benchmark,
+        "_verify_results",
+        lambda value, **options: results.append((value, options)) or tmp_path / "v.json",
+    )
+    monkeypatch.setattr(
+        run_benchmark,
+        "_mutate_results",
+        lambda value, **options: mutations.append((value, options)) or tmp_path / "m.json",
+    )
+
+    assert run_benchmark.main([
+        "--verify",
+        "latest",
+        "--dry-run",
+        "--verifier-model",
+        "fake-small",
+    ]) == 0
+    assert run_benchmark.main([
+        "--mutate",
+        "run.json",
+        "--verifier-model",
+        "fake-small",
+    ]) == 0
+
+    assert results == [(
+        "latest",
+        {"dry_run": True, "verifier_model": "fake-small"},
+    )]
+    assert mutations == [("run.json", {"verifier_model": "fake-small"})]
 
 
 @pytest.mark.parametrize(
@@ -1015,7 +1628,7 @@ def test_retry_provider_errors_merges_only_failed_records(monkeypatch, tmp_path)
     assert calls[0]["dry_run"] is False
     assert calls[0]["clean"] is False
     assert [item["status"] for item in payload["results"]] == ["correct", "correct"]
-    assert payload["retry_of"] == str(source_path)
+    assert payload["retry_of"] == source_path.name
     assert payload["run_kind"] == "full"
     assert payload["provider_error_count"] == 0
     assert payload["cleaning_version"] == 3
