@@ -260,6 +260,7 @@ def test_verify_cli_passes_id_filter_and_debug_option(monkeypatch):
         "verifier_model": None,
         "ids": ["q001"],
         "debug_payload": True,
+        "record_summary": False,
     }
     with pytest.raises(SystemExit) as error:
         run_benchmark.main(["--debug-payload"])
@@ -1016,6 +1017,105 @@ def test_wrong_answer_marked_verified_is_reported_as_dangerous(
     assert metrics["dangerous_cells"]["wrong_marked_verified"] == ["known-failure"]
 
 
+
+def test_verify_many_reuses_cache_and_reports_combined_results_with_provenance(
+    monkeypatch, tmp_path, capsys
+):
+    _, _, results_dir, cache_dir, first_file, _ = _saved_verification_fixture(
+        tmp_path, monkeypatch, [{"id": "q001"}]
+    )
+    second_file = results_dir / "repeat.json"
+    second_payload = json.loads(first_file.read_text(encoding="utf-8"))
+    second_payload["results"][0]["status"] = "wrong_number"
+    second_payload["results"][0]["expected"] = 12
+    second_file.write_text(json.dumps(second_payload), encoding="utf-8")
+    provider = FakeProvider()
+
+    def sql_response(messages, model):
+        del messages, model
+        provider.call_count += 1
+        return Completion(
+            text='{"kind":"sql","sql":"SELECT SUM(value) AS result FROM data"}',
+            input_tokens=10,
+            output_tokens=5,
+        )
+
+    provider.complete = sql_response
+    monkeypatch.setattr(run_benchmark, "FakeProvider", lambda: provider)
+    summary_file = tmp_path / "docs" / "results.md"
+
+    report_path = run_benchmark._verify_many(
+        [first_file.name, second_file.name],
+        verifier_model="fake-small",
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+        summary_file=summary_file,
+    )
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    metrics = report["metrics"]
+
+    assert provider.calls == 1
+    assert metrics["confusion_matrix"]["correct"]["VERIFIED"] == 1
+    assert metrics["confusion_matrix"]["wrong"]["VERIFIED"] == 1
+    assert metrics["claim_count"] == 2
+    assert metrics["cached_claim_count"] == 1
+    assert metrics["by_dataset"]["superstore"]["correct_question_count"] == 1
+    assert metrics["by_variant"]["clean"]["wrong_question_count"] == 1
+    assert metrics["catch_rate_wilson_95"]["successes"] == 0
+    assert metrics["catch_rate_wilson_95"]["trials"] == 1
+    assert metrics["dangerous_cells"]["wrong_marked_verified"] == [
+        {
+            "question_id": "q001",
+            "run_file": "repeat.json",
+            "dataset": "superstore",
+            "variant": "clean",
+        }
+    ]
+    assert report["files"] == [
+        {
+            "file": "run.json",
+            "clean_on": True,
+            "verifier_reads_cleaned_copy": True,
+        },
+        {
+            "file": "repeat.json",
+            "clean_on": True,
+            "verifier_reads_cleaned_copy": True,
+        },
+    ]
+    output = capsys.readouterr().out
+    assert "verifier always reads the cleaned copy" in output
+    assert "Counts and rates by dataset" in output
+    assert "UNVERIFIABLE reason category | count" in output
+    assert "Verification saved to" not in output
+    assert output.index("Verifier batch preflight") < output.index("run.json:")
+    assert not summary_file.exists()
+
+
+def test_wilson_interval_matches_known_95_percent_interval():
+    assert run_benchmark._wilson_interval(5, 10) == pytest.approx((0.23659, 0.76341), abs=0.00001)
+    assert run_benchmark._wilson_interval(0, 0) is None
+
+
+def test_verify_many_latest_count_excludes_report_files(monkeypatch, tmp_path):
+    _, _, results_dir, _, result_file, _ = _saved_verification_fixture(
+        tmp_path, monkeypatch, [{}]
+    )
+    (results_dir / "repeat.json").write_text(
+        result_file.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    for name in (
+        "old.verification.json",
+        "old.mutation.json",
+        "old-combined.verification.json",
+    ):
+        (results_dir / name).write_text("{}", encoding="utf-8")
+
+    selected = run_benchmark._resolve_verify_many_files(["latest:2"], results_dir)
+
+    assert {path.name for path in selected} == {"run.json", "repeat.json"}
+
+
 def test_correct_answer_marked_mismatch_is_a_dangerous_false_alarm(
     monkeypatch, tmp_path
 ):
@@ -1606,9 +1706,37 @@ def test_main_routes_verify_and_mutate_options(monkeypatch, tmp_path):
             "verifier_model": "fake-small",
             "ids": None,
             "debug_payload": False,
+            "record_summary": False,
         },
     )]
     assert mutations == [("run.json", {"verifier_model": "fake-small"})]
+
+
+def test_main_routes_verify_many_options(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(
+        run_benchmark,
+        "_verify_many",
+        lambda value, **options: calls.append((value, options)) or tmp_path / "combined.json",
+    )
+
+    assert run_benchmark.main([
+        "--verify-many",
+        "first.json",
+        "second.json",
+        "--record",
+    ]) == 0
+
+    assert calls == [(
+        ["first.json", "second.json"],
+        {
+            "dry_run": False,
+            "verifier_model": None,
+            "ids": None,
+            "debug_payload": False,
+            "record": True,
+        },
+    )]
 
 
 @pytest.mark.parametrize(

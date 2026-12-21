@@ -341,3 +341,8 @@
 - Total cost: $0.01394480; average latency: 6.7s; failed ids: h003, h006, h007
 - Attempts > 1: 0/10 (0.00%)
 
+
+## 21-12-2026 - Combined verifier benchmark
+- Files: 20261221T115000039658+0530-000001.json, 20261221T114853055509+0530-000001.json, 20261221T114750239552+0530-000001.json, 20261221T114637363367+0530-000001.json, 20261221T114403905960+0530-000001.json, 20261221T114123937656+0530-000001.json; confusion matrix: {'correct': {'VERIFIED': 23, 'MISMATCH': 0, 'UNVERIFIABLE': 0}, 'wrong': {'VERIFIED': 0, 'MISMATCH': 11, 'UNVERIFIABLE': 0}}; NOT_RUN questions: 26
+- Catch rate: 1.0; false-alarm rate: 0.0; unverifiable rate: 0.0
+- Cost: $0.01144370; cached claims: 24; latency/claim: 1.647s

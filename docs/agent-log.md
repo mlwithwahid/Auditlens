@@ -157,3 +157,8 @@
 - Changed: verifier retry/status/cache handling, claim-level metrics, cost reporting, --retry-not-run merge, and focused tests
 - Tests: pytest -q 273 passed (Docker); ruff check . passed
 - Left open: none
+
+## 21-12-2026 - batch verification reports
+- Changed: scripts/run_benchmark.py, tests/test_benchmark.py
+- Tests: pytest -q 277 passed (Docker); ruff check . passed
+- Left open: none

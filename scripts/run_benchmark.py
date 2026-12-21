@@ -12,7 +12,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from math import isfinite
+from math import isfinite, sqrt
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -61,6 +61,7 @@ from eval.ground_truth import (
 )
 from scripts.benchmark_verification import (
     VERIFICATION_CACHE_DIRECTORY,
+    _mask_json_text,
     cache_key_metadata,
     cache_path,
     find_verifier_cache,
@@ -2216,6 +2217,8 @@ def _verify_results(
     summary_file: Path | None = None,
     ids: Sequence[str] | None = None,
     debug_payload: bool = False,
+    record_summary: bool = False,
+    quiet: bool = False,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Path:
     source_path, payload, records = _read_benchmark_results(results_file, results_directory)
@@ -2277,10 +2280,12 @@ def _verify_results(
             raise ValueError(f"Result {record.get('id')} has invalid figure records.")
         eligible.append(record)
 
-    print(
-        f"Verifier skips: {legacy_count} legacy limited record(s) "
-        f"(first figure only; unit unknown), {no_figure_count} record(s) without figures."
-    )
+    if not quiet:
+        print(
+            f"Verifier skips: {legacy_count} legacy limited record(s) "
+            f"(first figure only; unit unknown), "
+            f"{no_figure_count} record(s) without figures."
+        )
     run_cleaning_version = payload.get("cleaning_version", "legacy")
     clean_on = payload.get("clean_on", False)
     if eligible and (
@@ -2350,18 +2355,20 @@ def _verify_results(
     try:
         max_spend = float(os.getenv("MAX_SPEND_USD", "5"))
     except ValueError as error:
-        print(
-            f"Verifier preflight: model={selected_model}, uncached_questions="
-            f"{len(missing_keys)}, estimate=${estimate:.8f}, MAX_SPEND_USD=invalid."
-        )
+        if not quiet:
+            print(
+                f"Verifier preflight: model={selected_model}, uncached_questions="
+                f"{len(missing_keys)}, estimate=${estimate:.8f}, MAX_SPEND_USD=invalid."
+            )
         raise BenchmarkPreflightError(
             "Preflight failed: MAX_SPEND_USD must be a finite non-negative number."
         ) from error
-    print(
-        f"Verifier preflight: model={selected_model}, uncached_questions="
-        f"{len(missing_keys)}, worst-case estimate=${estimate:.8f}, "
-        f"MAX_SPEND_USD=${max_spend:.8f}."
-    )
+    if not quiet:
+        print(
+            f"Verifier preflight: model={selected_model}, uncached_questions="
+            f"{len(missing_keys)}, worst-case estimate=${estimate:.8f}, "
+            f"MAX_SPEND_USD=${max_spend:.8f}."
+        )
     if not isfinite(max_spend) or max_spend < 0:
         raise BenchmarkPreflightError(
             "Preflight failed: MAX_SPEND_USD must be a finite non-negative number."
@@ -2565,38 +2572,39 @@ def _verify_results(
         ".verification.json",
         verification_payload,
     )
-    print(
-        f"Verification saved to {output_path}. "
-        f"Question-level confusion: {metrics['confusion_matrix']}"
-    )
-    print(
-        f"Claims: {metrics['claim_count']}; statuses: {metrics['claim_status_counts']}; "
-        f"cached claims: {metrics['cached_claim_count']}; "
-        f"model-call claims: {metrics['model_call_claim_count']}"
-    )
-    print(f"NOT_RUN claim ids: {metrics['not_run_claim_ids']}")
-    print(
-        f"Catch rate (wrong): {metrics['catch_rate_on_wrong']}; "
-        f"false-alarm rate (correct): {metrics['false_alarm_rate_on_correct']}; "
-        f"unverifiable rate: {metrics['unverifiable_rate']}"
-    )
-    print(
-        f"Added verifier cost: ${float(metrics['added_cost_usd']):.8f}; "
-        f"latency/question: {float(metrics['added_latency_s_per_question']):.3f}s"
-    )
-    print(
-        f"Text UNVERIFIABLE share: {metrics['text_unverifiable']}; "
-        f"multi-row UNVERIFIABLE share: {metrics['multirow_unverifiable']}"
-    )
-    print(f"Per-figure statuses: {metrics['per_figure_statuses']}")
-    print(f"Dangerous cells: {metrics['dangerous_cells']}")
+    if not quiet:
+        print(
+            f"Verification saved to {output_path}. "
+            f"Question-level confusion: {metrics['confusion_matrix']}"
+        )
+        print(
+            f"Claims: {metrics['claim_count']}; statuses: {metrics['claim_status_counts']}; "
+            f"cached claims: {metrics['cached_claim_count']}; "
+            f"model-call claims: {metrics['model_call_claim_count']}"
+        )
+        print(f"NOT_RUN claim ids: {metrics['not_run_claim_ids']}")
+        print(
+            f"Catch rate (wrong): {metrics['catch_rate_on_wrong']}; "
+            f"false-alarm rate (correct): {metrics['false_alarm_rate_on_correct']}; "
+            f"unverifiable rate: {metrics['unverifiable_rate']}"
+        )
+        print(
+            f"Added verifier cost: ${float(metrics['added_cost_usd']):.8f}; "
+            f"latency/question: {float(metrics['added_latency_s_per_question']):.3f}s"
+        )
+        print(
+            f"Text UNVERIFIABLE share: {metrics['text_unverifiable']}; "
+            f"multi-row UNVERIFIABLE share: {metrics['multirow_unverifiable']}"
+        )
+        print(f"Per-figure statuses: {metrics['per_figure_statuses']}")
+        print(f"Dangerous cells: {metrics['dangerous_cells']}")
     is_full_real = (
         not dry_run
         and provider_name == "gemini"
         and payload.get("run_kind") == "full"
         and payload.get("complete") is True
     )
-    if is_full_real:
+    if is_full_real and record_summary:
         summary_target = summary_file or SUMMARY_FILE
         summary_target.parent.mkdir(parents=True, exist_ok=True)
         with summary_target.open("a", encoding="utf-8") as destination:
@@ -2606,6 +2614,518 @@ def _verify_results(
                 results_file=source_path.name,
                 verifier_model=selected_model,
             ))
+    return output_path
+
+
+def _wilson_interval(successes: int, trials: int) -> tuple[float, float] | None:
+    if trials == 0:
+        return None
+    if successes < 0 or successes > trials:
+        raise ValueError("Wilson interval successes must be between zero and trials.")
+    z = 1.959963984540054
+    proportion = successes / trials
+    denominator = 1 + z * z / trials
+    center = (proportion + z * z / (2 * trials)) / denominator
+    margin = (
+        z
+        * sqrt(proportion * (1 - proportion) / trials + z * z / (4 * trials * trials))
+        / denominator
+    )
+    return center - margin, center + margin
+
+
+def _wilson_metric(successes: int, trials: int) -> dict[str, object]:
+    interval = _wilson_interval(successes, trials)
+    return {
+        "successes": successes,
+        "trials": trials,
+        "lower": interval[0] if interval else None,
+        "upper": interval[1] if interval else None,
+    }
+
+
+def _unverifiable_reason_category(reason: object) -> str:
+    text = str(reason).casefold()
+    if any(token in text for token in ("refus", "cannot answer", "unable to answer")):
+        return "model refusal"
+    if "rejected" in text and "sql" in text:
+        return "SQL rejected by the validator"
+    if "flagged by cleaning" in text or "date flag" in text:
+        return "date flag gate"
+    if any(token in text for token in ("execution", "timed out", "timeout", "duckdb")):
+        return "execution error"
+    if any(
+        token in text
+        for token in (
+            "column count",
+            "result rows",
+            "result columns",
+            "alignment",
+            "list answers",
+            "shape",
+            "schema",
+            "inconsistent column",
+        )
+    ):
+        return "shape mismatch"
+    if any(token in text for token in ("type", "numeric values", "finite")):
+        return "type mismatch"
+    return "other"
+
+
+def _combined_dimension_metrics(
+    questions: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    matrix = {
+        correctness: {status: 0 for status in ("VERIFIED", "MISMATCH", "UNVERIFIABLE")}
+        for correctness in ("correct", "wrong")
+    }
+    not_run = 0
+    for question in questions:
+        correctness = str(question["correctness"])
+        status = str(question["status"])
+        if status == "NOT_RUN":
+            not_run += 1
+        else:
+            matrix[correctness][status] += 1
+    correct_count = sum(matrix["correct"].values())
+    wrong_count = sum(matrix["wrong"].values())
+    eligible_count = correct_count + wrong_count
+    return {
+        "confusion_matrix": matrix,
+        "not_run_question_count": not_run,
+        "correct_question_count": correct_count,
+        "wrong_question_count": wrong_count,
+        "catch_rate_on_wrong": (matrix["wrong"]["MISMATCH"] / wrong_count if wrong_count else None),
+        "false_alarm_rate_on_correct": (
+            matrix["correct"]["MISMATCH"] / correct_count if correct_count else None
+        ),
+        "unverifiable_rate": (
+            (matrix["correct"]["UNVERIFIABLE"] + matrix["wrong"]["UNVERIFIABLE"]) / eligible_count
+            if eligible_count
+            else None
+        ),
+    }
+
+
+def _combined_verification_metrics(
+    question_rows: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    totals = _combined_dimension_metrics(question_rows)
+    claim_status_counts = {
+        status: 0 for status in ("VERIFIED", "MISMATCH", "UNVERIFIABLE", "NOT_RUN")
+    }
+    dangerous_verified: list[dict[str, object]] = []
+    dangerous_mismatch: list[dict[str, object]] = []
+    reasons = {
+        category: 0
+        for category in (
+            "model refusal",
+            "SQL rejected by the validator",
+            "date flag gate",
+            "execution error",
+            "shape mismatch",
+            "type mismatch",
+            "other",
+        )
+    }
+    cached_claim_count = 0
+    total_claim_count = 0
+    total_cost = 0.0
+    total_latency = 0.0
+    by_dataset: dict[str, list[Mapping[str, object]]] = defaultdict(list)
+    by_variant: dict[str, list[Mapping[str, object]]] = defaultdict(list)
+
+    for question in question_rows:
+        by_dataset[str(question["dataset"])].append(question)
+        by_variant[str(question["variant"])].append(question)
+        status = str(question["status"])
+        ledger = question["ledger"]
+        if not isinstance(ledger, list):
+            continue
+        for entry in ledger:
+            if not isinstance(entry, dict):
+                continue
+            claim_status = entry.get("status")
+            if claim_status in claim_status_counts:
+                claim_status_counts[str(claim_status)] += 1
+            total_claim_count += 1
+            if claim_status == "UNVERIFIABLE":
+                category = _unverifiable_reason_category(entry.get("reason", ""))
+                reasons[category] += 1
+        cached_ids = question.get("cached_claim_ids")
+        if isinstance(cached_ids, list):
+            cached_claim_count += len(cached_ids)
+        total_cost += float(question.get("added_cost_usd", 0.0))
+        total_latency += float(question.get("added_latency_s", 0.0))
+        dangerous = {
+            "question_id": question["id"],
+            "run_file": question["run_file"],
+            "dataset": question["dataset"],
+            "variant": question["variant"],
+        }
+        if question["correctness"] == "wrong" and status == "VERIFIED":
+            dangerous_verified.append(dangerous)
+        elif question["correctness"] == "correct" and status == "MISMATCH":
+            dangerous_mismatch.append(dangerous)
+
+    eligible_questions = int(totals["correct_question_count"]) + int(totals["wrong_question_count"])
+    claim_latency = total_latency / total_claim_count if total_claim_count else 0.0
+    wrong_count = int(totals["wrong_question_count"])
+    correct_count = int(totals["correct_question_count"])
+    totals.update(
+        {
+            "claim_count": total_claim_count,
+            "claim_status_counts": claim_status_counts,
+            "cached_claim_count": cached_claim_count,
+            "not_run_claim_count": claim_status_counts["NOT_RUN"],
+            "catch_rate_wilson_95": _wilson_metric(
+                int(totals["confusion_matrix"]["wrong"]["MISMATCH"]), wrong_count
+            ),
+            "false_alarm_rate_wilson_95": _wilson_metric(
+                int(totals["confusion_matrix"]["correct"]["MISMATCH"]), correct_count
+            ),
+            "unverifiable_reason_counts": reasons,
+            "dangerous_cells": {
+                "wrong_marked_verified": dangerous_verified,
+                "correct_marked_mismatch": dangerous_mismatch,
+            },
+            "total_cost_usd": round(total_cost, 10),
+            "total_latency_s": total_latency,
+            "latency_s_per_claim": claim_latency,
+            "by_dataset": {
+                key: _combined_dimension_metrics(rows) for key, rows in sorted(by_dataset.items())
+            },
+            "by_variant": {
+                key: _combined_dimension_metrics(rows) for key, rows in sorted(by_variant.items())
+            },
+            "not_run_count": int(totals["not_run_question_count"]),
+            "rate_denominator_question_count": eligible_questions,
+        }
+    )
+    return totals
+
+
+def _resolve_verify_many_files(
+    result_files: Sequence[str],
+    results_directory: Path | None = None,
+) -> list[Path]:
+    directory = results_directory or RESULTS_DIRECTORY
+    if len(result_files) == 1 and result_files[0].casefold().startswith("latest:"):
+        count = _parse_limit(result_files[0].split(":", 1)[1])
+        paths = sorted(
+            (
+                path
+                for path in directory.glob("*.json")
+                if not path.name.casefold().endswith((".verification.json", ".mutation.json"))
+                and "combined" not in path.stem.casefold()
+            ),
+            key=lambda path: (path.stat().st_mtime_ns, path.name),
+            reverse=True,
+        )
+        if len(paths) < count:
+            raise FileNotFoundError(
+                f"Requested latest:{count}, but found only {len(paths)} analyst results file(s)."
+            )
+        return paths[:count]
+    paths = []
+    for result_file in result_files:
+        path = _benchmark_results_path(result_file, directory)
+        name = path.name.casefold()
+        if (
+            name.endswith((".verification.json", ".mutation.json"))
+            or "combined" in path.stem.casefold()
+        ):
+            raise ValueError(f"Not an analyst results file: {path}")
+        paths.append(path)
+    return paths
+
+
+def _verify_many_preflight(
+    paths: Sequence[Path],
+    *,
+    dry_run: bool,
+    verifier_model: str | None,
+    cache_directory: Path | None,
+    ids: Sequence[str] | None = None,
+) -> tuple[str, Mapping[str, object], int, float]:
+    models = _load_models(DEFAULT_MODELS_FILE)
+    selected_model = verifier_model or ("fake-small" if dry_run else _default_model(models))
+    model_config = _preflight_model(selected_model, models, dry_run=dry_run, provider_needed=False)
+    cache_dir = cache_directory or (REPOSITORY_ROOT / VERIFICATION_CACHE_DIRECTORY)
+    uncached_keys: set[str] = set()
+    for source_path in paths:
+        _, payload, records = _read_benchmark_results(str(source_path), source_path.parent)
+        if ids is not None:
+            missing_ids = set(ids) - {str(record["id"]) for record in records}
+            if missing_ids:
+                raise ValueError(
+                    f"Question id(s) not found in {source_path.name}: "
+                    f"{', '.join(sorted(missing_ids))}."
+                )
+        clean_version = payload.get("cleaning_version", "legacy")
+        clean_on = payload.get("clean_on", False)
+        for record in records:
+            if ids is not None and record["id"] not in ids:
+                continue
+            figures = record.get("figures")
+            if (
+                record.get("results_schema_version") != VERIFICATION_RESULTS_SCHEMA_VERSION
+                or not isinstance(figures, list)
+                or not figures
+            ):
+                continue
+            if not all(isinstance(figure, dict) for figure in figures):
+                raise ValueError(f"Result {record.get('id')} has invalid figure records.")
+            if (
+                not isinstance(clean_version, (str, int))
+                or isinstance(clean_version, bool)
+                or not isinstance(clean_on, bool)
+            ):
+                raise ValueError(
+                    f"Benchmark results must include cleaning_version and clean_on: "
+                    f"{source_path.name}"
+                )
+            dataset_file = _record_dataset_file(record)
+            source_hash = record.get("dataset_sha256")
+            if not isinstance(source_hash, str) or _sha256_file(dataset_file) != source_hash:
+                raise ValueError(
+                    f"Dataset hash does not match the saved record for question {record['id']}."
+                )
+            data_hash = cleaned_data_fingerprint(dataset_file)
+            metadata = cache_key_metadata(
+                dataset=str(record.get("dataset")),
+                variant=str(record.get("variant")),
+                question_id=str(record.get("id")),
+                cleaning_version=clean_version,
+                clean_on=clean_on,
+                verifier_model=selected_model,
+                cleaned_data_sha256=data_hash,
+            )
+            target_cache = cache_path(cache_dir, metadata)
+            cached = None
+            if target_cache.is_file():
+                candidate = read_verifier_cache(target_cache, metadata)
+                if (
+                    candidate.get("source_sha256") == source_hash
+                    and candidate.get("cacheable") is True
+                ):
+                    cached = candidate
+            if cached is None:
+                uncached_keys.add(str(target_cache))
+
+    simulated = dry_run or model_config.get("provider") == "fake"
+    estimate = 0.0 if simulated else _estimate_verifier_cost(len(uncached_keys), model_config)
+    try:
+        max_spend = float(os.getenv("MAX_SPEND_USD", "5"))
+    except ValueError as error:
+        raise BenchmarkPreflightError(
+            "Preflight failed: MAX_SPEND_USD must be a finite non-negative number."
+        ) from error
+    print(
+        f"Verifier batch preflight: model={selected_model}, "
+        f"uncached_claims={len(uncached_keys)}, "
+        f"worst-case estimate=${estimate:.8f}, MAX_SPEND_USD=${max_spend:.8f}."
+    )
+    if not isfinite(max_spend) or max_spend < 0:
+        raise BenchmarkPreflightError(
+            "Preflight failed: MAX_SPEND_USD must be a finite non-negative number."
+        )
+    if estimate > max_spend:
+        raise BenchmarkPreflightError(
+            f"Preflight refused to start: verifier estimate (${estimate:.8f}) "
+            f"exceeds MAX_SPEND_USD (${max_spend:.8f})."
+        )
+    if uncached_keys:
+        _preflight_model(selected_model, models, dry_run=dry_run)
+    return selected_model, model_config, len(uncached_keys), estimate
+
+
+def _write_combined_verification(
+    results_directory: Path,
+    payload: Mapping[str, object],
+) -> Path:
+    results_directory.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().astimezone().strftime("%Y%m%dT%H%M%S%f%z")
+    suffix = 0
+    while True:
+        collision = f"-{suffix:03d}" if suffix else ""
+        path = results_directory / f"{timestamp}-combined{collision}.verification.json"
+        try:
+            with path.open("x", encoding="utf-8") as destination:
+                json.dump(
+                    _mask_json_text(dict(payload)),
+                    destination,
+                    ensure_ascii=False,
+                    indent=2,
+                    allow_nan=False,
+                )
+                destination.write("\n")
+                destination.flush()
+                os.fsync(destination.fileno())
+        except FileExistsError:
+            suffix += 1
+            continue
+        return path
+
+
+def _verify_many(
+    result_files: Sequence[str],
+    *,
+    dry_run: bool = False,
+    verifier_model: str | None = None,
+    results_directory: Path | None = None,
+    cache_directory: Path | None = None,
+    summary_file: Path | None = None,
+    ids: Sequence[str] | None = None,
+    debug_payload: bool = False,
+    record: bool = False,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Path:
+    paths = _resolve_verify_many_files(result_files, results_directory)
+    selected_model, _, uncached_count, estimate = _verify_many_preflight(
+        paths,
+        dry_run=dry_run,
+        verifier_model=verifier_model,
+        cache_directory=cache_directory,
+        ids=ids,
+    )
+    question_rows: list[dict[str, object]] = []
+    file_headers = []
+    per_file_outputs = []
+    for source_path in paths:
+        _, source_payload, source_records = _read_benchmark_results(
+            str(source_path), source_path.parent
+        )
+        clean_on = source_payload.get("clean_on", False)
+        file_headers.append(
+            {
+                "file": source_path.name,
+                "clean_on": clean_on,
+                "verifier_reads_cleaned_copy": True,
+            }
+        )
+        print(
+            f"{source_path.name}: analyst cleaning "
+            f"{'on' if clean_on else 'off'}; verifier always reads the cleaned copy."
+        )
+        verification_path = _verify_results(
+            source_path.name,
+            dry_run=dry_run,
+            verifier_model=selected_model,
+            results_directory=source_path.parent,
+            cache_directory=cache_directory,
+            ids=ids,
+            debug_payload=debug_payload,
+            record_summary=False,
+            quiet=True,
+            sleep=sleep,
+        )
+        verification_payload = json.loads(verification_path.read_text(encoding="utf-8"))
+        results_by_id = {
+            str(result["id"]): result
+            for result in verification_payload.get("results", [])
+            if isinstance(result, dict) and isinstance(result.get("id"), str)
+        }
+        for source_record in source_records:
+            if ids is not None and source_record["id"] not in ids:
+                continue
+            result = results_by_id.get(str(source_record["id"]))
+            ledger = result.get("ledger", []) if result else []
+            if not isinstance(ledger, list):
+                ledger = []
+            question_rows.append(
+                {
+                    "id": str(source_record["id"]),
+                    "run_file": source_path.name,
+                    "dataset": str(
+                        source_record.get("dataset", source_payload.get("dataset", "unknown"))
+                    ),
+                    "variant": str(
+                        source_record.get("variant", source_payload.get("variant", "unknown"))
+                    ),
+                    "correctness": (
+                        "correct" if source_record.get("status") == "correct" else "wrong"
+                    ),
+                    "status": question_status(ledger) if ledger else "NOT_RUN",
+                    "ledger": ledger,
+                    "cached_claim_ids": result.get("cached_claim_ids", []) if result else [],
+                    "added_cost_usd": result.get("added_cost_usd", 0.0) if result else 0.0,
+                    "added_latency_s": result.get("added_latency_s", 0.0) if result else 0.0,
+                }
+            )
+        per_file_outputs.append(
+            {
+                "source_results_file": source_path.name,
+                "verification_file": verification_path.name,
+                "metrics": verification_payload.get("metrics", {}),
+            }
+        )
+
+    metrics = _combined_verification_metrics(question_rows)
+    report: dict[str, object] = {
+        "verification_schema_version": 1,
+        "report_kind": "combined",
+        "created_at": datetime.now().astimezone().isoformat(),
+        "verifier_model": selected_model,
+        "verifier_reads_cleaned_copy": True,
+        "files": file_headers,
+        "uncached_claim_count_at_preflight": uncached_count,
+        "worst_case_estimate_usd": estimate,
+        "per_file": per_file_outputs,
+        "question_results": question_rows,
+        "metrics": metrics,
+    }
+    output_path = _write_combined_verification(
+        results_directory or RESULTS_DIRECTORY,
+        report,
+    )
+    print(
+        f"Combined verification: confusion={metrics['confusion_matrix']}; "
+        f"NOT_RUN questions={metrics['not_run_count']}, "
+        f"NOT_RUN claims={metrics['not_run_claim_count']}."
+    )
+    print(
+        f"Catch rate on wrong={metrics['catch_rate_on_wrong']} "
+        f"(Wilson 95% {metrics['catch_rate_wilson_95']['lower']}–"
+        f"{metrics['catch_rate_wilson_95']['upper']}, "
+        f"{metrics['catch_rate_wilson_95']['successes']}/"
+        f"{metrics['catch_rate_wilson_95']['trials']}); "
+        f"false-alarm rate on correct={metrics['false_alarm_rate_on_correct']} "
+        f"(Wilson 95% {metrics['false_alarm_rate_wilson_95']['lower']}–"
+        f"{metrics['false_alarm_rate_wilson_95']['upper']}, "
+        f"{metrics['false_alarm_rate_wilson_95']['successes']}/"
+        f"{metrics['false_alarm_rate_wilson_95']['trials']}); "
+        f"unverifiable rate={metrics['unverifiable_rate']}."
+    )
+    print(f"Counts and rates by dataset: {json.dumps(metrics['by_dataset'], ensure_ascii=False)}")
+    print(f"Counts and rates by variant: {json.dumps(metrics['by_variant'], ensure_ascii=False)}")
+    print(f"Dangerous cells: {json.dumps(metrics['dangerous_cells'], ensure_ascii=False)}")
+    print("UNVERIFIABLE reason category | count")
+    for category, count in metrics["unverifiable_reason_counts"].items():
+        print(f"{category} | {count}")
+    print(
+        f"Total verifier cost=${metrics['total_cost_usd']:.8f}; "
+        f"cached claims={metrics['cached_claim_count']}; "
+        f"latency/claim={metrics['latency_s_per_claim']:.3f}s."
+    )
+    print(f"Combined verification saved to {output_path}.")
+    if record:
+        summary_target = summary_file or SUMMARY_FILE
+        summary_target.parent.mkdir(parents=True, exist_ok=True)
+        with summary_target.open("a", encoding="utf-8") as destination:
+            destination.write(
+                f"\n## {datetime.now().strftime('%d-%m-%Y')} - Combined verifier benchmark\n"
+                f"- Files: {', '.join(path.name for path in paths)}; "
+                f"confusion matrix: {metrics['confusion_matrix']}; "
+                f"NOT_RUN questions: {metrics['not_run_count']}\n"
+                f"- Catch rate: {metrics['catch_rate_on_wrong']}; "
+                f"false-alarm rate: {metrics['false_alarm_rate_on_correct']}; "
+                f"unverifiable rate: {metrics['unverifiable_rate']}\n"
+                f"- Cost: ${metrics['total_cost_usd']:.8f}; "
+                f"cached claims: {metrics['cached_claim_count']}; "
+                f"latency/claim: {metrics['latency_s_per_claim']:.3f}s\n"
+            )
     return output_path
 
 
@@ -2822,6 +3342,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="VERIFICATION_FILE",
     )
     report_options.add_argument("--verify", metavar="RESULTS_FILE_OR_LATEST")
+    report_options.add_argument(
+        "--verify-many",
+        nargs="+",
+        metavar="RESULTS_FILE_OR_LATEST:N",
+        help="Verify multiple analyst results files, or the N newest with latest:N.",
+    )
     report_options.add_argument("--mutate", metavar="RESULTS_FILE_OR_LATEST")
     parser.add_argument("--limit", type=_parse_limit)
     parser.add_argument(
@@ -2857,8 +3383,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.debug_payload and not (args.verify or args.retry_not_run):
-        parser.error("--debug-payload can only be used with --verify or --retry-not-run.")
+    if args.debug_payload and not (
+        args.verify or args.verify_many or args.retry_not_run
+    ):
+        parser.error(
+            "--debug-payload can only be used with --verify, --verify-many, "
+            "or --retry-not-run."
+        )
     if args.verify:
         try:
             _verify_results(
@@ -2867,6 +3398,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 verifier_model=args.verifier_model,
                 ids=args.ids,
                 debug_payload=args.debug_payload,
+                record_summary=args.record,
             )
         except BenchmarkPreflightError as error:
             print(str(error), file=sys.stderr)
@@ -2876,6 +3408,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         except (ValueError, FileNotFoundError, OSError) as error:
             print(f"Verification failed: {error}", file=sys.stderr)
+            return 1
+        return 0
+    if args.verify_many:
+        try:
+            _verify_many(
+                args.verify_many,
+                dry_run=args.dry_run,
+                verifier_model=args.verifier_model,
+                ids=args.ids,
+                debug_payload=args.debug_payload,
+                record=args.record,
+            )
+        except BenchmarkPreflightError as error:
+            print(str(error), file=sys.stderr)
+            return 2
+        except SpendLimitError as error:
+            print(f"Verification failed: {error}", file=sys.stderr)
+            return 2
+        except (ValueError, FileNotFoundError, OSError) as error:
+            print(f"Combined verification failed: {error}", file=sys.stderr)
             return 1
         return 0
     if args.mutate:
