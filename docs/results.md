@@ -256,3 +256,24 @@
 - Total cost: $0.01388230; average latency: 5.9s; failed ids: h003, h006, h007
 - Attempts > 1: 0/10 (0.00%)
 
+
+## 21-12-2026 - Verifier benchmark summary (20261220T115345269284+0530.json)
+- Verifier model: gemini-3.5-flash-lite; confusion matrix: {'correct': {'VERIFIED': 0, 'MISMATCH': 0, 'UNVERIFIABLE': 0}, 'wrong': {'VERIFIED': 0, 'MISMATCH': 0, 'UNVERIFIABLE': 0}}
+- Catch rate on wrong answers: None; false-alarm rate on correct answers: None; unverifiable rate: None
+- Added verifier cost: $0.00000000; added latency/question: 0.000s
+- Dangerous cells: wrong/VERIFIED=[]; correct/MISMATCH=[]
+- Text UNVERIFIABLE share: {'unverifiable': 0, 'total': 0, 'share': None}; multi-row UNVERIFIABLE share: {'unverifiable': 0, 'total': 0, 'share': None}
+## 21-12-2026 - Benchmark summary (variant: superstore_format_noise)
+- Model: gemini-3.5-flash-lite; variant: superstore_format_noise; label: verifier-noclean
+- Accuracy (all questions): 30.00%; excluding provider_error: 30.00% (provider_error count: 0); (3/10 questions); by category: aggregate 100.00%; distinct_count 100.00%; filtered_aggregate 0.00%; filtered_count 0.00%; group_by 0.00%; ratio 0.00%; time_trend 0.00%; top_k 0.00%; unanswerable 100.00%
+- Statuses (count/all questions, ids): Correct 3/10 (30.0%); ids: q001, q005, q010; Wrong-number 3/10 (30.0%); ids: q002, q003, q004; Wrong-answer 0/10 (0.0%); ids: none; Wrongly-refused 0/10 (0.0%); ids: none; Invalid-output 1/10 (10.0%); ids: q006; Sandbox-error 3/10 (30.0%); ids: q007, q008, q009; Provider-error 0/10 (0.0%); ids: none; Budget-stopped 0/10 (0.0%); ids: none
+- Total cost: $0.02651720; average latency: 16.0s; failed ids: q002, q003, q004, q006, q007, q008, q009
+- Attempts > 1: 6/10 (60.00%)
+
+
+## 21-12-2026 - Verifier benchmark summary (20261221T101516064699+0530.json)
+- Verifier model: gemini-3.5-flash-lite; confusion matrix: {'correct': {'VERIFIED': 0, 'MISMATCH': 0, 'UNVERIFIABLE': 2}, 'wrong': {'VERIFIED': 0, 'MISMATCH': 0, 'UNVERIFIABLE': 3}}
+- Catch rate on wrong answers: 0.0; false-alarm rate on correct answers: 0.0; unverifiable rate: 1.0
+- Added verifier cost: $0.01246970; added latency/question: 13.015s
+- Dangerous cells: wrong/VERIFIED=[]; correct/MISMATCH=[]
+- Text UNVERIFIABLE share: {'unverifiable': 0, 'total': 0, 'share': None}; multi-row UNVERIFIABLE share: {'unverifiable': 0, 'total': 0, 'share': None}

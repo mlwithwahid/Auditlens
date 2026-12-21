@@ -70,7 +70,7 @@ from scripts.benchmark_verification import (
     question_status,
     read_verifier_cache,
     verification_metrics,
-    write_json_atomic,
+    write_json_unique,
     write_verifier_cache,
 )
 
@@ -471,7 +471,8 @@ def _preflight_model(
     models: Mapping[str, Mapping[str, object]],
     *,
     dry_run: bool,
-) -> None:
+    provider_needed: bool = True,
+) -> Mapping[str, object]:
     model_config = models.get(model)
     if model_config is None:
         raise BenchmarkPreflightError(
@@ -482,11 +483,17 @@ def _preflight_model(
         raise BenchmarkPreflightError(
             f"Preflight failed: no supported provider is configured for model {model!r}."
         )
-    if not dry_run and provider == "gemini" and not load_api_key("gemini"):
+    if (
+        provider_needed
+        and not dry_run
+        and provider == "gemini"
+        and not load_api_key("gemini")
+    ):
         raise BenchmarkPreflightError(
             "Preflight failed: GEMINI_API_KEY was not found in the process environment "
             "or dotenv configuration."
         )
+    return model_config
 
 
 def _worst_case_cost(question_count: int, model_config: Mapping[str, object]) -> float:
@@ -1072,7 +1079,7 @@ def _failure_results_path(
         ]
         if not paths:
             raise FileNotFoundError(f"No saved benchmark results found in {results_directory}.")
-        return max(paths, key=lambda path: path.stat().st_mtime)
+        return max(paths, key=lambda path: (path.stat().st_mtime_ns, path.name))
     path = Path(results_file)
     if not path.is_file() and not path.is_absolute():
         path = results_directory / path
@@ -1431,10 +1438,12 @@ def _retry_provider_errors(
     })
     results_directory.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().astimezone().strftime("%Y%m%dT%H%M%S%f%z")
-    result_path = results_directory / f"{timestamp}.json"
-    result_path.write_text(
-        json.dumps(merged_payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-        encoding="utf-8",
+    result_path = write_json_unique(
+        results_directory,
+        timestamp,
+        ".json",
+        merged_payload,
+        mask_text=False,
     )
     print(f"Merged retry saved to {result_path} (source: {source_path})")
     return result_path
@@ -1635,10 +1644,12 @@ def _run_benchmark_once(
         }
         results_directory.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now().astimezone().strftime("%Y%m%dT%H%M%S%f%z")
-        result_path = results_directory / f"{timestamp}.json"
-        result_path.write_text(
-            json.dumps(result_payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-            encoding="utf-8",
+        result_path = write_json_unique(
+            results_directory,
+            timestamp,
+            ".json",
+            result_payload,
+            mask_text=False,
         )
 
     _print_summary(summary, selected_variant)
@@ -1763,7 +1774,7 @@ def _benchmark_results_path(
         ]
         if not paths:
             raise FileNotFoundError(f"No saved benchmark results found in {directory}.")
-        return max(paths, key=lambda path: path.stat().st_mtime)
+        return max(paths, key=lambda path: (path.stat().st_mtime_ns, path.name))
     path = Path(results_file)
     if not path.is_file() and not path.is_absolute():
         path = directory / path
@@ -1958,7 +1969,6 @@ def _verify_results(
 ) -> Path:
     source_path, payload, records = _read_benchmark_results(results_file, results_directory)
     cache_dir = cache_directory or (REPOSITORY_ROOT / VERIFICATION_CACHE_DIRECTORY)
-    output_path = source_path.with_name(f"{source_path.stem}.verification.json")
     skipped: list[dict[str, object]] = []
     legacy_count = 0
     no_figure_count = 0
@@ -2021,16 +2031,6 @@ def _verify_results(
     selected_model = verifier_model or (
         "fake-small" if dry_run else _default_model(models)
     )
-    model_config = models.get(selected_model)
-    if model_config is None:
-        raise BenchmarkPreflightError(
-            f"Preflight failed: verifier model {selected_model!r} is not in models.yaml."
-        )
-    provider_name = model_config.get("provider")
-    if provider_name not in {"fake", "gemini"}:
-        raise BenchmarkPreflightError(
-            f"Preflight failed: unsupported verifier provider for {selected_model!r}."
-        )
 
     prepared: list[dict[str, object]] = []
     missing_keys: set[str] = set()
@@ -2068,6 +2068,13 @@ def _verify_results(
             "cache": cached,
         })
 
+    model_config = _preflight_model(
+        selected_model,
+        models,
+        dry_run=dry_run,
+        provider_needed=False,
+    )
+    provider_name = model_config["provider"]
     simulated = dry_run or provider_name == "fake"
     estimate = (
         0.0
@@ -2098,15 +2105,8 @@ def _verify_results(
             f"Preflight refused to start: verifier estimate (${estimate:.8f}) "
             f"exceeds MAX_SPEND_USD (${max_spend:.8f})."
         )
-    if (
-        missing_keys
-        and not dry_run
-        and provider_name == "gemini"
-        and not os.getenv("GEMINI_API_KEY")
-    ):
-        raise BenchmarkPreflightError(
-            "GEMINI_API_KEY is missing from the process environment; .env is not read."
-        )
+    if missing_keys:
+        _preflight_model(selected_model, models, dry_run=dry_run)
 
     spaced_provider: _SpacedVerifierProvider | None = None
     if missing_keys:
@@ -2115,7 +2115,7 @@ def _verify_results(
             delegate = FakeProvider()
         else:
             delegate = GeminiProvider(
-                api_key_loader=lambda: os.getenv("GEMINI_API_KEY"),
+                api_key_loader=lambda: load_api_key("gemini"),
                 models_file=DEFAULT_MODELS_FILE,
             )
         spaced_provider = _SpacedVerifierProvider(
@@ -2280,7 +2280,12 @@ def _verify_results(
         "results": verification_questions,
         "metrics": metrics,
     }
-    write_json_atomic(output_path, verification_payload)
+    output_path = write_json_unique(
+        source_path.parent,
+        source_path.stem,
+        ".verification.json",
+        verification_payload,
+    )
     print(
         f"Verification saved to {output_path}. "
         f"Question-level confusion: {metrics['confusion_matrix']}"
@@ -2328,8 +2333,6 @@ def _mutate_results(
 ) -> Path:
     source_path, payload, records = _read_benchmark_results(results_file, results_directory)
     cache_dir = cache_directory or (REPOSITORY_ROOT / VERIFICATION_CACHE_DIRECTORY)
-    output_path = source_path.with_name(f"{source_path.stem}.mutation.json")
-
     mutations: list[dict[str, object]] = []
     missing_cache_ids: list[str] = []
     not_mutable: dict[str, int] = defaultdict(int)
@@ -2465,7 +2468,12 @@ def _mutate_results(
         ),
         "metrics": report,
     }
-    write_json_atomic(output_path, mutation_payload)
+    output_path = write_json_unique(
+        source_path.parent,
+        source_path.stem,
+        ".mutation.json",
+        mutation_payload,
+    )
     print(
         f"Mutation report saved to {output_path}; cache-missing questions: "
         f"{report['cache_missing_question_ids']}; corruption catch rates: "

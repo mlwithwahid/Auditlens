@@ -30,7 +30,7 @@ class UnknownModelError(ValueError):
 
 
 def load_api_key(provider: str) -> str | None:
-    """Load dotenv configuration and return the provider-specific key without logging it."""
+    """Load runtime dotenv config; developers must not inspect or print the `.env` file."""
     load_dotenv()
     environment_name = {
         "gemini": "GEMINI_API_KEY",

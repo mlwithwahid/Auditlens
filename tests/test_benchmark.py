@@ -1,5 +1,6 @@
 import hashlib
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -490,6 +491,67 @@ def test_repeat_saves_each_run_and_prints_pass_and_accuracy_aggregation(
     assert "max=100.00%" in output
 
 
+def test_repeat_runs_with_same_clock_save_distinct_result_files(
+    monkeypatch, tmp_path, capsys
+):
+    _configure_dry_run(monkeypatch, tmp_path, [_question("q001")])
+    fixed_instant = datetime(2026, 12, 21, 5, 0, tzinfo=timezone.utc)
+    fixed_local_time = fixed_instant.astimezone()
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (
+                fixed_instant.astimezone(tz)
+                if tz is not None
+                else fixed_local_time.replace(tzinfo=None)
+            )
+
+    monkeypatch.setattr(run_benchmark, "datetime", FixedDateTime)
+    monkeypatch.setattr(
+        run_benchmark,
+        "_prepare_agent",
+        lambda *_args, **_kwargs: (object(), object()),
+    )
+    statuses = iter(["correct"] * 5)
+    monkeypatch.setattr(
+        run_benchmark,
+        "_run_case",
+        lambda case, *_args, **_kwargs: {
+            "id": case.question_id,
+            "category": case.question["category"],
+            "status": next(statuses),
+            "attempts": 1,
+            "latency": 0.1,
+            "cost": 0,
+        },
+    )
+    results_directory = tmp_path / "results"
+
+    run_benchmark.run_benchmark(
+        dataset="superstore",
+        dry_run=True,
+        results_directory=results_directory,
+        summary_file=tmp_path / "summary.md",
+        repeat=5,
+    )
+    result_files = list(results_directory.glob("*.json"))
+
+    assert len(result_files) == 5
+    assert len({path.name for path in result_files}) == 5
+    assert sorted(path.name for path in result_files) == [
+        f"{fixed_local_time.strftime('%Y%m%dT%H%M%S%f%z')}-{index:06d}.json"
+        for index in range(1, 6)
+    ]
+    assert run_benchmark._benchmark_results_path("latest", results_directory) == max(
+        result_files, key=lambda path: (path.stat().st_mtime_ns, path.name)
+    )
+    assert run_benchmark._failure_results_path("latest", results_directory) == max(
+        result_files, key=lambda path: (path.stat().st_mtime_ns, path.name)
+    )
+    capsys.readouterr()
+
+
 def test_no_clean_flag_is_forwarded_and_recorded(monkeypatch, tmp_path):
     _configure_dry_run(monkeypatch, tmp_path, [_question("q001")])
     received_clean_values = []
@@ -675,6 +737,8 @@ def test_verification_cache_reuses_fake_provider_outcome_and_keeps_analyst_priva
     assert fake.calls == first_calls
     assert rerun["results"][0]["cache_hit"]
     assert rerun["metrics"]["added_cost_usd"] == 0
+    assert rerun_path != output_path
+    assert output_path.exists()
     assert result_file.read_bytes() == original_results
 
 
@@ -916,10 +980,17 @@ def test_mutation_reports_missing_cache_without_model_call(monkeypatch, tmp_path
         cache_directory=cache_dir,
     )
     report = json.loads(output_path.read_text(encoding="utf-8"))
+    rerun_path = run_benchmark._mutate_results(
+        result_file.name,
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+    )
 
     assert report["cache_only"]
     assert report["metrics"]["cache_missing_question_ids"] == ["q001"]
     assert "cleaned-data hash" in report["cache_requirement"]
+    assert rerun_path != output_path
+    assert output_path.exists()
 
 
 @pytest.mark.parametrize(
@@ -1001,6 +1072,45 @@ def test_verify_refuses_over_budget_before_provider_call(monkeypatch, tmp_path, 
         )
 
     assert "worst-case estimate=" in capsys.readouterr().out
+
+
+def test_verification_uses_shared_api_key_loader(monkeypatch, tmp_path, capsys):
+    _, _, results_dir, cache_dir, result_file, _ = _saved_verification_fixture(
+        tmp_path, monkeypatch, [{}]
+    )
+    loaded_providers = []
+    provider_loaders = []
+    secret_value = "test-key-not-for-output"
+
+    def shared_loader(provider):
+        loaded_providers.append(provider)
+        return secret_value
+
+    class LoaderCheckingProvider:
+        def complete(self, messages, model):
+            assert provider_loaders[0]() == secret_value
+            return FakeProvider().complete(messages, model)
+
+    def gemini_provider(*, api_key_loader, models_file):
+        del models_file
+        provider_loaders.append(api_key_loader)
+        return LoaderCheckingProvider()
+
+    monkeypatch.setattr(run_benchmark, "load_api_key", shared_loader)
+    monkeypatch.setattr(run_benchmark, "GeminiProvider", gemini_provider)
+
+    run_benchmark._verify_results(
+        result_file.name,
+        verifier_model="gemini-3.5-flash-lite",
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+        sleep=lambda _delay: None,
+    )
+
+    assert loaded_providers
+    assert set(loaded_providers) == {"gemini"}
+    assert provider_loaders
+    assert secret_value not in capsys.readouterr().out
 
 
 def test_spaced_verifier_provider_waits_four_seconds_between_calls():

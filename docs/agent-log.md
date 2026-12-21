@@ -127,3 +127,13 @@
 - Changed: benchmark schema/CLI/cache/mutation, detailed verifier outcomes and per-claim latency, PII-safe text persistence, focused tests, and this log
 - Tests: pytest -q 248 passed; ruff check . passed
 - Left open: multi-row result values are omitted from cache to avoid saving dataset rows; mutation reports those claims as UNVERIFIABLE
+
+## 21-12-2026 - shared verifier key loading
+- Changed: verifier preflight/provider key loading, dotenv-disabled test fixture, shared-loader regression test
+- Tests: pytest -q 249 passed; ruff check . passed
+- Left open: mutation reports are cache-only and do not require a provider
+
+## 21-12-2026 - unique benchmark output filenames
+- Changed: counter-based exclusive result, verification, and mutation JSON outputs; fixed-clock regression coverage
+- Tests: pytest -q passed twice (250 each); ruff check . passed
+- Left open: none

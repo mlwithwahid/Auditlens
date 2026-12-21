@@ -50,6 +50,36 @@ def write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
     temporary_path.replace(path)
 
 
+def write_json_unique(
+    directory: Path,
+    stem: str,
+    suffix: str,
+    payload: Mapping[str, object],
+    *,
+    mask_text: bool = True,
+) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    values = _mask_json_text(dict(payload)) if mask_text else dict(payload)
+    serialized = json.dumps(
+        values,
+        ensure_ascii=False,
+        indent=2,
+        allow_nan=False,
+    ) + "\n"
+    counter = 1
+    while True:
+        path = directory / f"{stem}-{counter:06d}{suffix}"
+        try:
+            with path.open("x", encoding="utf-8") as destination:
+                destination.write(serialized)
+                destination.flush()
+                os.fsync(destination.fileno())
+        except FileExistsError:
+            counter += 1
+            continue
+        return path
+
+
 def cache_key_metadata(
     *,
     dataset: str,
