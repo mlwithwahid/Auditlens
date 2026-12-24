@@ -153,6 +153,7 @@
 - Tests: pytest -q 263 passed (Docker); ruff check . passed
 - Left open: none; response cache keys include model/messages and verifier calls bypass it
 
+
 ## 21-12-2026 - verifier infrastructure retries
 - Changed: verifier retry/status/cache handling, claim-level metrics, cost reporting, --retry-not-run merge, and focused tests
 - Tests: pytest -q 273 passed (Docker); ruff check . passed
@@ -178,3 +179,8 @@
 - Changed: core/ingest/pii.py, profile.py, __init__.py; core/verify/agent.py, __init__.py; scripts/benchmark_verification.py, run_benchmark.py; tests/test_ingest.py, test_analyst.py, test_benchmark.py
 - Tests: pytest -q 296 passed (Docker); ruff check . passed
 - Left open: no profile truncation found; h007's refusal needs run/model-level diagnosis.
+
+## 23-12-2026 - single-shot baseline and ablation report
+- Changed: core/baselines/single_shot.py, scripts/run_benchmark.py, scripts/ablation_report.py, focused tests
+- Tests: pytest -q 309 passed (Docker); ruff check . passed
+- Left open: author single_shot_system.txt, then run and verify the four real setups

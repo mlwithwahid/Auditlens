@@ -29,6 +29,14 @@ from core.agents import (
     RefusalResponse,
 )
 from core.agents.analyst import DEFAULT_PROMPT_FILE as DEFAULT_ANALYST_PROMPT_FILE
+from core.baselines import (
+    MAX_INPUT_TOKEN_ESTIMATE,
+    MAX_SAMPLE_ROWS,
+    BaselineOutputError,
+    SingleShotAgent,
+    SingleShotRun,
+)
+from core.baselines.single_shot import DEFAULT_PROMPT_FILE as DEFAULT_SINGLE_SHOT_PROMPT_FILE
 from core.cleaning import CLEANING_VERSION as VERIFIER_CLEANING_VERSION
 from core.eval_scoring import ScoreOutcome, ScoreStatus, score_response
 from core.ingest import mask_structured_text, mask_text
@@ -573,6 +581,60 @@ def _prepare_agent(
     return agent, recorder
 
 
+def _prepare_single_shot_agent(
+    model: str,
+    *,
+    dry_run: bool,
+    cache_dir: Path,
+    spend_file: Path,
+    models: Mapping[str, Mapping[str, object]],
+    models_file: Path,
+    sleep: Callable[[float], None],
+) -> tuple[SingleShotAgent, CallRecorder]:
+    provider_name = models[model].get("provider")
+    provider: Provider | None = DryRunProvider() if dry_run else None
+    agent = SingleShotAgent(
+        provider=provider,
+        prompt_file=DEFAULT_SINGLE_SHOT_PROMPT_FILE,
+        models_file=models_file,
+        cache_dir=cache_dir,
+        spend_file=spend_file,
+    )
+    agent.model = model
+
+    if dry_run:
+        selected_provider = provider
+    else:
+        selected_provider = agent.client.provider_registry.get(str(provider_name))
+    if selected_provider is None:
+        raise ValueError(f"No provider registered for model {model!r}.")
+
+    recorder = CallRecorder(
+        selected_provider,
+        model,
+        models_file=models_file,
+        delay_s=0 if dry_run else 4,
+        sleep=sleep,
+        free_mode=dry_run,
+    )
+    if dry_run:
+        agent.provider = recorder
+
+        def fake_chat(
+            messages: list[dict[str, str]],
+            selected_model: str,
+            provider: Provider | None = None,
+        ) -> Completion:
+            if provider is not recorder:
+                raise RuntimeError("Dry-run provider was not selected.")
+            return recorder.complete(messages, selected_model)
+
+        agent.client.chat = fake_chat
+    else:
+        agent.client.provider_registry[str(provider_name)] = recorder
+    return agent, recorder
+
+
 def _expected_value(
     case: QuestionCase,
     dataframes: dict[str, pd.DataFrame],
@@ -648,12 +710,17 @@ def _make_record(
     refusal_message: str | None = None,
     clarifying_question: str | None = None,
     figures: Sequence[Figure] = (),
+    mode: str = "analyst",
+    rows_included: int | None = None,
+    total_rows: int | None = None,
+    sample_truncated: bool | None = None,
 ) -> dict[str, object]:
     record: dict[str, object] = {
         "results_schema_version": VERIFICATION_RESULTS_SCHEMA_VERSION,
         "id": case.question_id,
         "dataset": case.dataset,
         "variant": case.variant,
+        "mode": mode,
         "dataset_path": _relative_dataset_path(case.raw_file),
         "dataset_sha256": _sha256_file(case.raw_file),
         "question_text": str(case.question["question"]),
@@ -677,6 +744,9 @@ def _make_record(
         "final_error": final_error[:200] if final_error is not None else None,
         "refusal_message": refusal_message,
         "clarifying_question": clarifying_question,
+        "rows_included": rows_included,
+        "total_rows": total_rows,
+        "sample_truncated": sample_truncated,
     }
     return _mask_record_text(record)
 
@@ -691,10 +761,11 @@ def _last_attempt_error(error: AnalystExecutionError) -> str:
 
 def _run_case(
     case: QuestionCase,
-    agent: AnalystAgent,
+    agent: AnalystAgent | SingleShotAgent,
     recorder: CallRecorder,
     expected: object,
     clean: bool = True,
+    mode: str = "analyst",
 ) -> dict[str, object]:
     if not case.raw_file.is_file():
         raise FileNotFoundError(f"Benchmark dataset file not found: {case.raw_file}")
@@ -706,12 +777,28 @@ def _run_case(
     final_error: str | None = None
     refusal_message: str | None = None
     clarifying_question: str | None = None
+    rows_included: int | None = None
+    total_rows: int | None = None
+    sample_truncated: bool | None = None
     try:
-        response = agent.run(
-            case.raw_file,
-            str(case.question["question"]),
-            clean=clean,
-        )
+        if mode == "single_shot":
+            execution: SingleShotRun = agent.run(
+                case.raw_file,
+                str(case.question["question"]),
+            )
+            response = execution.response
+            rows_included = execution.rows_included
+            total_rows = execution.total_rows
+            sample_truncated = execution.sample_truncated
+        else:
+            response = agent.run(
+                case.raw_file,
+                str(case.question["question"]),
+                clean=clean,
+            )
+    except BaselineOutputError as error:
+        forced_status = "invalid_output"
+        final_error = str(error).splitlines()[0][:200]
     except SpendLimitError:
         forced_status = "budget_stopped"
         final_error = "Spend limit reached."
@@ -750,6 +837,10 @@ def _run_case(
             final_error = "Sandbox execution failed."
         else:
             raise
+    if mode == "single_shot":
+        sample = getattr(agent, "last_sample", None)
+        if isinstance(sample, tuple) and len(sample) == 3:
+            rows_included, total_rows, sample_truncated = sample
     latency_s = time.perf_counter() - started
 
     if forced_status == "budget_stopped":
@@ -773,10 +864,10 @@ def _run_case(
         raise RuntimeError("Analyst run returned no response and no classified error.")
 
     if isinstance(response, AnalystResult):
-        generated_code = response.code
+        generated_code = response.code if mode == "analyst" else ""
         assumptions = response.assumptions
     else:
-        generated_code = recorder.generated_code
+        generated_code = "" if mode == "single_shot" else recorder.generated_code
         assumptions = recorder.assumptions
 
     return _make_record(
@@ -797,6 +888,10 @@ def _run_case(
         refusal_message=refusal_message,
         clarifying_question=clarifying_question,
         figures=response.figures if isinstance(response, AnalystResult) else (),
+        mode=mode,
+        rows_included=rows_included,
+        total_rows=total_rows,
+        sample_truncated=sample_truncated,
     )
 
 
@@ -808,6 +903,7 @@ def _read_resume(
     dataset: str,
     variant: str,
     clean: bool,
+    mode: str = "analyst",
 ) -> dict[str, dict[str, object]]:
     with path.open("r", encoding="utf-8") as source:
         payload = json.load(source)
@@ -821,6 +917,8 @@ def _read_resume(
         raise ValueError("Resume file variant does not match the selected variant.")
     if payload.get("clean_on", False) is not clean:
         raise ValueError("Resume file cleaning mode does not match the selected mode.")
+    if payload.get("mode", "analyst") != mode:
+        raise ValueError("Resume file analysis mode does not match the selected mode.")
 
     records: dict[str, dict[str, object]] = {}
     for record in payload["results"]:
@@ -996,6 +1094,7 @@ def _summary_markdown(
     model: str,
     label: str,
     variant: str,
+    mode: str = "analyst",
 ) -> str:
     accuracy_by_category = summary["accuracy_by_category"]
     if isinstance(accuracy_by_category, dict):
@@ -1018,8 +1117,8 @@ def _summary_markdown(
         for status in SUMMARY_STATUSES
     )
     return (
-        f"## {date_text} - Benchmark summary (variant: {variant})\n"
-        f"- Model: {model}; variant: {variant}; label: {label}\n"
+        f"## {date_text} - Benchmark summary (variant: {variant}, mode: {mode})\n"
+        f"- Model: {model}; variant: {variant}; label: {label}; mode: {mode}\n"
         f"- Accuracy (all questions): {_format_rate(summary['accuracy'])}; "
         f"excluding provider_error: "
         f"{_format_rate(summary['accuracy_excluding_provider_errors'])} "
@@ -1152,7 +1251,7 @@ def _compare_results(results_directory: Path | None = None) -> None:
         return
 
     latest_by_group: dict[
-        tuple[str, str, bool, int],
+        tuple[str, str, str, bool, int],
         tuple[float, str, dict[str, object]],
     ] = {}
     unknown_files: list[str] = []
@@ -1187,15 +1286,23 @@ def _compare_results(results_directory: Path | None = None) -> None:
             continue
         default_dataset = payload.get("dataset")
         default_variant = payload.get("variant", "clean")
-        if not isinstance(default_dataset, str) or not isinstance(default_variant, str):
-            raise ValueError(f"Invalid dataset or variant in benchmark result {path}.")
+        default_mode = payload.get("mode", "analyst")
+        if (
+            not isinstance(default_dataset, str)
+            or not isinstance(default_variant, str)
+            or not isinstance(default_mode, str)
+            or default_mode not in {"analyst", "single_shot"}
+        ):
+            raise ValueError(
+                f"Invalid dataset, variant, or mode in benchmark result {path}."
+            )
         clean_on = payload.get("clean_on", False)
         if not isinstance(clean_on, bool):
             unknown_files.append(path.name)
             continue
 
         grouped_records: dict[
-            tuple[str, str, bool, int],
+            tuple[str, str, str, bool, int],
             list[dict[str, object]],
         ] = defaultdict(list)
         for record in payload["results"]:
@@ -1203,18 +1310,23 @@ def _compare_results(results_directory: Path | None = None) -> None:
                 raise ValueError(f"Invalid question record in benchmark result {path}.")
             dataset = record.get("dataset", default_dataset)
             variant = record.get("variant", default_variant)
+            mode = record.get("mode", default_mode)
             status = record.get("status")
             attempts = record.get("attempts", 0)
             if (
                 not isinstance(dataset, str)
                 or not isinstance(variant, str)
+                or not isinstance(mode, str)
+                or mode not in {"analyst", "single_shot"}
                 or not isinstance(status, str)
                 or not isinstance(attempts, int)
                 or isinstance(attempts, bool)
                 or attempts < 0
             ):
                 raise ValueError(f"Invalid question record in benchmark result {path}.")
-            grouped_records[(dataset, variant, clean_on, cleaning_version)].append(record)
+            grouped_records[(mode, dataset, variant, clean_on, cleaning_version)].append(
+                record
+            )
 
         created_at = payload.get("created_at")
         try:
@@ -1256,9 +1368,10 @@ def _compare_results(results_directory: Path | None = None) -> None:
         "Provider errors",
         "Attempts > 1",
         "Latest run",
+        "Mode",
     )
     rows = []
-    for (dataset, variant, clean_on, cleaning_version), (_, filename, stats) in sorted(
+    for (mode, dataset, variant, clean_on, cleaning_version), (_, filename, stats) in sorted(
         latest_by_group.items()
     ):
         questions = int(stats["questions"])
@@ -1285,6 +1398,7 @@ def _compare_results(results_directory: Path | None = None) -> None:
             str(provider_error_count),
             f"{retried}/{attempted} ({retry_rate})",
             filename,
+            mode,
         ))
     if not rows:
         print("No full real benchmark runs found.")
@@ -1357,6 +1471,9 @@ def _retry_provider_errors(
     clean_on = source_payload.get("clean_on", False)
     if not isinstance(clean_on, bool):
         raise ValueError(f"Benchmark result has an invalid cleaning mode: {source_path}")
+    mode = source_payload.get("mode", "analyst")
+    if not isinstance(mode, str) or mode not in {"analyst", "single_shot"}:
+        raise ValueError(f"Benchmark result has an invalid analysis mode: {source_path}")
     if any(record.get("variant", variant) != variant for record in source_records):
         raise ValueError(f"Benchmark result contains multiple variants: {source_path}")
     retry_ids = [record.get("id") for record in provider_errors]
@@ -1371,6 +1488,7 @@ def _retry_provider_errors(
             retry_path = run_benchmark(
                 dataset=dataset,
                 variant=None if variant == "clean" else variant,
+                mode=mode,
                 ids=retry_ids,
                 dry_run=False,
                 model=model,
@@ -1636,6 +1754,7 @@ def _run_benchmark_once(
     *,
     dataset: str = "all",
     variant: str | None = None,
+    mode: str = "analyst",
     limit: int | None = None,
     ids: Sequence[str] | None = None,
     dry_run: bool = False,
@@ -1651,6 +1770,10 @@ def _run_benchmark_once(
 ) -> Path:
     if dataset not in {"superstore", "hr", "all"}:
         raise ValueError(f"Unsupported dataset: {dataset}")
+    if not isinstance(mode, str) or mode not in {"analyst", "single_shot"}:
+        raise ValueError(f"Unsupported analysis mode: {mode}")
+    if mode == "single_shot" and not clean:
+        raise ValueError("single_shot mode always uses cleaning; remove --no-clean.")
     if limit is not None and limit <= 0:
         raise ValueError("--limit must be greater than zero.")
     if ids is not None and (not ids or len(ids) != len(set(ids))):
@@ -1675,6 +1798,7 @@ def _run_benchmark_once(
             dataset=dataset,
             variant=selected_variant,
             clean=clean,
+            mode=mode,
         )
 
     record_by_id: dict[str, dict[str, object]] = {}
@@ -1685,6 +1809,10 @@ def _run_benchmark_once(
         resumed_record = dict(previous)
         resumed_record.setdefault("dataset", case.dataset)
         resumed_record.setdefault("variant", case.variant)
+        resumed_record.setdefault("mode", mode)
+        resumed_record.setdefault("rows_included", None)
+        resumed_record.setdefault("total_rows", None)
+        resumed_record.setdefault("sample_truncated", None)
         record_by_id[case.question_id] = resumed_record
     if dry_run:
         max_spend = float("inf")
@@ -1728,7 +1856,7 @@ def _run_benchmark_once(
         cache_dir = temp_dir / "cache"
         spend_file = temp_dir / "dry-run-spend.json" if dry_run else DEFAULT_SPEND_FILE
 
-        agent: AnalystAgent | None = None
+        agent: AnalystAgent | SingleShotAgent | None = None
         recorder: CallRecorder | None = None
 
         for case in selected_cases:
@@ -1753,11 +1881,17 @@ def _run_benchmark_once(
                     cost=0.0,
                     generated_code=None,
                     assumptions=[],
+                    mode=mode,
                 )
                 continue
 
             if agent is None or recorder is None:
-                agent, recorder = _prepare_agent(
+                prepare = (
+                    _prepare_single_shot_agent
+                    if mode == "single_shot"
+                    else _prepare_agent
+                )
+                agent, recorder = prepare(
                     selected_model,
                     dry_run=dry_run,
                     cache_dir=cache_dir,
@@ -1767,7 +1901,14 @@ def _run_benchmark_once(
                     sleep=sleep,
                 )
 
-            question_record = _run_case(case, agent, recorder, expected, clean)
+            question_record = _run_case(
+                case,
+                agent,
+                recorder,
+                expected,
+                clean,
+                mode=mode,
+            )
             record_by_id[case.question_id] = question_record
             if question_record["status"] == "budget_stopped":
                 budget_stopped = True
@@ -1803,6 +1944,7 @@ def _run_benchmark_once(
             "cleaning_version": CLEANING_VERSION,
             "dataset": dataset,
             "variant": selected_variant,
+            "mode": mode,
             "model": selected_model,
             "label": mask_text(
                 (label or ("dry-run" if dry_run else "unlabeled"))
@@ -1813,6 +1955,25 @@ def _run_benchmark_once(
             ),
             "dry_run": dry_run,
             "clean_on": clean,
+            "sample_max_rows": MAX_SAMPLE_ROWS if mode == "single_shot" else None,
+            "sample_token_budget_estimate": (
+                MAX_INPUT_TOKEN_ESTIMATE if mode == "single_shot" else None
+            ),
+            "rows_included": (
+                {str(record["id"]): record.get("rows_included") for record in records}
+                if mode == "single_shot"
+                else None
+            ),
+            "total_rows": (
+                {str(record["id"]): record.get("total_rows") for record in records}
+                if mode == "single_shot"
+                else None
+            ),
+            "sample_truncated": (
+                {str(record["id"]): record.get("sample_truncated") for record in records}
+                if mode == "single_shot"
+                else None
+            ),
             "run_kind": run_kind,
             "provider_error_count": sum(
                 record["status"] == "provider_error" for record in records
@@ -1853,6 +2014,7 @@ def _run_benchmark_once(
                 model=selected_model,
                 label=str(result_payload["label"]),
                 variant=selected_variant,
+                mode=mode,
             ))
             destination.write("\n")
     if authentication_aborted:
@@ -1902,6 +2064,7 @@ def run_benchmark(
     *,
     dataset: str = "all",
     variant: str | None = None,
+    mode: str = "analyst",
     limit: int | None = None,
     ids: Sequence[str] | None = None,
     dry_run: bool = False,
@@ -1924,6 +2087,7 @@ def run_benchmark(
         _run_benchmark_once(
             dataset=dataset,
             variant=variant,
+            mode=mode,
             limit=limit,
             ids=ids,
             dry_run=dry_run,
@@ -2216,6 +2380,9 @@ def _verify_results(
     sleep: Callable[[float], None] = time.sleep,
 ) -> Path:
     source_path, payload, records = _read_benchmark_results(results_file, results_directory)
+    mode = payload.get("mode", "analyst")
+    if not isinstance(mode, str) or mode not in {"analyst", "single_shot"}:
+        raise ValueError(f"Benchmark result has an invalid analysis mode: {source_path}.")
     if ids is not None:
         requested_ids = set(ids)
         available_ids = {str(record.get("id")) for record in records}
@@ -2519,6 +2686,7 @@ def _verify_results(
             "id": question_id,
             "dataset": record.get("dataset"),
             "variant": record.get("variant"),
+            "mode": record.get("mode", mode),
             "analyst_status": record.get("status"),
             "figures": record["figures"],
             "question_text": question_text,
@@ -2557,6 +2725,7 @@ def _verify_results(
         "verification_schema_version": 1,
         "created_at": datetime.now().astimezone().isoformat(),
         "source_results_file": source_path.name,
+        "mode": mode,
         "verifier_model": selected_model,
         "dry_run": dry_run,
         "results_schema_version": payload.get("results_schema_version"),
@@ -2743,10 +2912,12 @@ def _combined_verification_metrics(
     mismatch_examples: list[dict[str, object]] = []
     by_dataset: dict[str, list[Mapping[str, object]]] = defaultdict(list)
     by_variant: dict[str, list[Mapping[str, object]]] = defaultdict(list)
+    by_mode: dict[str, list[Mapping[str, object]]] = defaultdict(list)
 
     for question in question_rows:
         by_dataset[str(question["dataset"])].append(question)
         by_variant[str(question["variant"])].append(question)
+        by_mode[str(question.get("mode", "analyst"))].append(question)
         if question.get("analyst_status") == "wrongly_refused":
             wrongly_refused_question_count += 1
         status = str(question["status"])
@@ -2881,6 +3052,9 @@ def _combined_verification_metrics(
             },
             "by_variant": {
                 key: _combined_dimension_metrics(rows) for key, rows in sorted(by_variant.items())
+            },
+            "by_mode": {
+                key: _combined_dimension_metrics(rows) for key, rows in sorted(by_mode.items())
             },
             "no_figures_question_count": int(totals["no_figures_question_count"]),
             "rate_denominator_question_count": eligible_questions,
@@ -3095,10 +3269,14 @@ def _verify_many(
             str(source_path), source_path.parent
         )
         clean_on = source_payload.get("clean_on", False)
+        mode = source_payload.get("mode", "analyst")
+        if not isinstance(mode, str) or mode not in {"analyst", "single_shot"}:
+            raise ValueError(f"Benchmark result has an invalid analysis mode: {source_path}.")
         file_headers.append(
             {
                 "file": source_path.name,
                 "clean_on": clean_on,
+                "mode": mode,
                 "verifier_reads_cleaned_copy": True,
             }
         )
@@ -3145,6 +3323,7 @@ def _verify_many(
                 {
                     "id": str(source_record["id"]),
                     "run_file": source_path.name,
+                    "mode": source_record.get("mode", mode),
                     "dataset": str(
                         source_record.get("dataset", source_payload.get("dataset", "unknown"))
                     ),
@@ -3166,6 +3345,7 @@ def _verify_many(
             {
                 "source_results_file": source_path.name,
                 "verification_file": verification_path.name,
+                "mode": source_payload.get("mode", "analyst"),
                 "metrics": verification_payload.get("metrics", {}),
             }
         )
@@ -3177,6 +3357,11 @@ def _verify_many(
         "created_at": datetime.now().astimezone().isoformat(),
         "verifier_model": selected_model,
         "verifier_reads_cleaned_copy": True,
+        "mode": (
+            next(iter({str(row["mode"]) for row in question_rows}))
+            if len({str(row["mode"]) for row in question_rows}) == 1
+            else "mixed"
+        ),
         "files": file_headers,
         "uncached_claim_count_at_preflight": uncached_count,
         "worst_case_estimate_usd": estimate,
@@ -3237,6 +3422,7 @@ def _verify_many(
     )
     print(f"Counts and rates by dataset: {json.dumps(metrics['by_dataset'], ensure_ascii=False)}")
     print(f"Counts and rates by variant: {json.dumps(metrics['by_variant'], ensure_ascii=False)}")
+    print(f"Counts and rates by mode: {json.dumps(metrics['by_mode'], ensure_ascii=False)}")
     print(f"Dangerous cells: {json.dumps(metrics['dangerous_cells'], ensure_ascii=False)}")
     print("UNVERIFIABLE reason category | count")
     for category, count in metrics["unverifiable_reason_counts"].items():
@@ -3413,6 +3599,7 @@ def _mutate_results(
         "mutation_schema_version": 1,
         "created_at": datetime.now().astimezone().isoformat(),
         "source_results_file": source_path.name,
+        "mode": payload.get("mode", "analyst"),
         "verifier_model_filter": verifier_model,
         "cache_only": True,
         "cache_requirement": (
@@ -3473,6 +3660,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="all",
     )
     parser.add_argument("--variant")
+    parser.add_argument(
+        "--mode",
+        choices=("analyst", "single_shot"),
+        default="analyst",
+    )
     report_options = parser.add_mutually_exclusive_group()
     report_options.add_argument("--compare", action="store_true")
     report_options.add_argument("--failures", metavar="RESULTS_FILE_OR_LATEST")
@@ -3533,6 +3725,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "--debug-payload can only be used with --verify, --verify-many, "
             "or --retry-not-run."
         )
+    if args.mode == "single_shot" and args.no_clean:
+        parser.error("--mode single_shot always uses cleaning; --no-clean is not allowed.")
     if args.verify:
         try:
             _verify_results(
@@ -3627,6 +3821,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_benchmark(
             dataset=args.dataset,
             variant=args.variant,
+            mode=args.mode,
             limit=args.limit,
             ids=args.ids,
             dry_run=args.dry_run,

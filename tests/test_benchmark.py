@@ -11,7 +11,7 @@ from core.agents import ClarifyingQuestionResponse, Figure, RefusalResponse
 from core.llm.fake import FakeProvider
 from core.llm.gemini import GeminiRateLimitError, GeminiTimeoutError, MissingAPIKeyError
 from core.llm.types import Completion
-from core.verify import SQLRunOutcome, verifier_fingerprints
+from core.verify import LedgerEntry, SQLRunOutcome, VerificationRun, verifier_fingerprints
 from eval.ground_truth import GROUND_TRUTH, GROUND_TRUTH_HR
 from scripts import run_benchmark
 from scripts.benchmark_verification import (
@@ -1080,14 +1080,18 @@ def test_verify_many_reuses_cache_and_reports_combined_results_with_provenance(
         {
             "file": "run.json",
             "clean_on": True,
+            "mode": "analyst",
             "verifier_reads_cleaned_copy": True,
         },
         {
             "file": "repeat.json",
             "clean_on": True,
+            "mode": "analyst",
             "verifier_reads_cleaned_copy": True,
         },
     ]
+    assert report["mode"] == "analyst"
+    assert metrics["by_mode"]["analyst"]["correct_question_count"] == 1
     output = capsys.readouterr().out
     assert "verifier always reads the cleaned copy" in output
     assert "no_figures questions=0" in output
@@ -2224,7 +2228,7 @@ def test_full_real_run_appends_variant_and_retry_summary_without_network(
     assert partial_payload["run_kind"] == "partial"
 
     content = summary_file.read_text(encoding="utf-8")
-    assert "Benchmark summary (variant: clean)" in content
+    assert "Benchmark summary (variant: clean, mode: analyst)" in content
     assert "variant: clean; label: unlabeled" in content
     assert "Wrongly-refused 1/1 (100.0%); ids: q001" in content
     assert "Attempts > 1: 1/1 (100.00%)" in content
@@ -2536,6 +2540,144 @@ def test_failed_attempt_error_is_truncated_to_200_characters(tmp_path):
     result = run_benchmark._run_case(case, FailedAgent(), recorder, 1)
 
     assert result["final_error"] == "x" * 200
+
+
+def test_single_shot_mode_is_recorded_on_run_and_each_question(
+    monkeypatch, tmp_path
+):
+    question = _question("q001")
+    _configure_dry_run(monkeypatch, tmp_path, [question])
+    prompt_file = tmp_path / "single_shot_system.txt"
+    prompt_file.write_text("Test single-shot prompt", encoding="utf-8")
+    monkeypatch.setattr(run_benchmark, "DEFAULT_SINGLE_SHOT_PROMPT_FILE", prompt_file)
+    results_dir = tmp_path / "results"
+
+    result_path = run_benchmark._run_benchmark_once(
+        dataset="superstore",
+        ids=["q001"],
+        dry_run=True,
+        mode="single_shot",
+        results_directory=results_dir,
+        summary_file=tmp_path / "summary.md",
+        sleep=lambda _delay: None,
+    )
+
+    payload = json.loads(result_path.read_text(encoding="utf-8"))
+    record = payload["results"][0]
+    assert payload["mode"] == "single_shot"
+    assert payload["clean_on"] is True
+    assert payload["rows_included"] == {"q001": 1}
+    assert payload["total_rows"] == {"q001": 1}
+    assert payload["sample_truncated"] == {"q001": False}
+    assert record["mode"] == "single_shot"
+    assert record["rows_included"] == 1
+    assert record["total_rows"] == 1
+    assert record["sample_truncated"] is False
+    assert record["generated_code"] == ""
+
+
+def test_single_shot_mode_rejects_no_clean_flag():
+    with pytest.raises(SystemExit):
+        run_benchmark.main(["--mode", "single_shot", "--no-clean"])
+
+
+def test_verify_accepts_single_shot_without_analyst_code(
+    monkeypatch, tmp_path
+):
+    _, _, results_dir, cache_dir, result_file, _ = (
+        _saved_verification_fixture(
+            tmp_path,
+            monkeypatch,
+            [{"id": "q001"}],
+        )
+    )
+    payload = json.loads(result_file.read_text(encoding="utf-8"))
+    payload["mode"] = "single_shot"
+    payload["results"][0]["generated_code"] = ""
+    payload["results"][0]["mode"] = "single_shot"
+    result_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    def fake_invoke_verifier(**kwargs):
+        assert kwargs["analyst_code"] == ""
+        data_hash, profile_hash = verifier_fingerprints(kwargs["dataset_file"])
+        entry = LedgerEntry(
+            claim_id="baseline-claim",
+            question_id="q001",
+            label="count",
+            analyst_value=10,
+            verifier_value=10,
+            status="VERIFIED",
+            reason="Values agree.",
+            analyst_code_hash=hashlib.sha256(b"").hexdigest(),
+            verifier_sql="SELECT SUM(value) AS result FROM data",
+            cleaning_flags_for_columns_used=[],
+            cleaning_version="v3",
+            verifier_model="fake-small",
+            verifier_attempts=1,
+            verifier_cost_usd=0.0,
+            verifier_latency_s=0.0,
+        )
+        return VerificationRun(
+            ledger=[entry],
+            verifier_sql="SELECT SUM(value) AS result FROM data",
+            columns=["result"],
+            rows=[[10]],
+            failure_reason=None,
+            cleaned_data_sha256=data_hash,
+            profile_sha256=profile_hash,
+            cleaning_log=[],
+            verifier_model="fake-small",
+            verifier_cost_usd=0.0,
+            input_tokens=0,
+            output_tokens=0,
+            verifier_latency_s=0.0,
+            verifier_attempts=1,
+            cacheable=False,
+        )
+
+    monkeypatch.setattr(run_benchmark, "_invoke_verifier", fake_invoke_verifier)
+
+    verification_path = run_benchmark._verify_results(
+        result_file.name,
+        dry_run=True,
+        results_directory=results_dir,
+        cache_directory=cache_dir,
+        sleep=lambda _delay: None,
+    )
+
+    verification = json.loads(verification_path.read_text(encoding="utf-8"))
+    assert verification["mode"] == "single_shot"
+    assert verification["results"][0]["mode"] == "single_shot"
+
+
+def test_compare_keeps_analysis_modes_separate(monkeypatch, tmp_path, capsys):
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    common = {
+        "created_at": "2026-12-23T12:00:00+05:30",
+        "cleaning_version": 3,
+        "dataset": "superstore",
+        "variant": "clean",
+        "dry_run": False,
+        "clean_on": True,
+        "run_kind": "full",
+        "provider_error_count": 0,
+        "complete": True,
+    }
+    for mode in ("analyst", "single_shot"):
+        (results_dir / f"{mode}.json").write_text(json.dumps({
+            **common,
+            "mode": mode,
+            "results": [{"id": "q001", "status": "correct", "attempts": 1}],
+        }), encoding="utf-8")
+    monkeypatch.setattr(run_benchmark, "RESULTS_DIRECTORY", results_dir)
+
+    assert run_benchmark.main(["--compare"]) == 0
+
+    output = capsys.readouterr().out
+    assert "Mode" in output
+    assert "analyst" in output
+    assert "single_shot" in output
 
 
 def test_model_preflight_rejects_unknown_model_without_key_lookup(monkeypatch):
